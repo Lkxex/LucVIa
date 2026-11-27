@@ -191,11 +191,11 @@ mod tests {
     #[test]
     fn bake_and_lookahead_leave_room_for_live_game_allocations() {
         for (commit, bake, lookahead, growth) in [
-            (128 * MIB, false, false, false),
-            (256 * MIB, true, false, false),
-            (512 * MIB, true, true, false),
-            (768 * MIB, true, true, false),
-            (1024 * MIB, true, true, true),
+            (64 * MIB, false, false, false),
+            (128 * MIB, true, false, false),
+            (192 * MIB, true, true, false),
+            (256 * MIB, true, true, false),
+            (384 * MIB, true, true, true),
         ] {
             assert_eq!(has_upload_reserve(commit, true), bake);
             assert_eq!(has_upload_reserve(commit, false), lookahead);
