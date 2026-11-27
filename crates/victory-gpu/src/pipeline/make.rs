@@ -291,6 +291,13 @@ fn slow_limit() -> usize {
     })
 }
 
+/// Graphics pipelines are made before compute ones, and compute ones never
+/// hold every worker (upstream #3025).
+fn graphics_first() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| std::env::var_os("VICTORY_PIPELINE_GRAPHICS_FIRST").is_none_or(|v| v != "0"))
+}
+
 struct Queue {
     /// Requested passes over the screen: before all others, and the only ones
     /// [`SCREEN_WORKERS`] take.
@@ -301,6 +308,13 @@ struct Queue {
     slow: VecDeque<Arc<Pending>>,
     slow_now: usize,
     requested: VecDeque<Arc<Pending>>,
+    /// Compute pipelines, after the graphics ones of the same list.
+    requested_compute: VecDeque<Arc<Pending>>,
+    early_compute: VecDeque<Arc<Pending>>,
+    /// Compute pipelines being made, and how many may be: all workers but
+    /// one, so one is always free for graphics.
+    compute_now: usize,
+    compute_cap: usize,
 }
 
 impl Queue {
@@ -311,6 +325,10 @@ impl Queue {
             slow: VecDeque::new(),
             slow_now: 0,
             requested: VecDeque::new(),
+            requested_compute: VecDeque::new(),
+            early_compute: VecDeque::new(),
+            compute_now: 0,
+            compute_cap: usize::MAX,
         }
     }
 
@@ -326,12 +344,17 @@ impl Queue {
             return None;
         }
         p.queue_state.store(priority, Ordering::Relaxed);
+        let compute = p.graphics.is_none() && graphics_first();
         if priority == REQUESTED && p.screen && screens_first() {
             self.screen.push_back(p.clone());
+        } else if priority == REQUESTED && compute {
+            self.requested_compute.push_back(p.clone());
         } else if priority == REQUESTED {
             self.requested.push_back(p.clone());
         } else if slow {
             self.slow.push_back(p.clone());
+        } else if compute {
+            self.early_compute.push_back(p.clone());
         } else {
             self.early.push_back(p.clone());
         }
@@ -343,11 +366,24 @@ impl Queue {
         let unclaimed = |list: &mut VecDeque<Arc<Pending>>| {
             std::iter::from_fn(|| list.pop_front()).find(|p| p.queue_state.load(Ordering::Relaxed) == EARLY)
         };
+        let compute_free = self.compute_now < self.compute_cap;
         let mut p = self.screen.pop_front();
         if p.is_none() && !screens_only {
-            p = self.requested.pop_front().or_else(|| unclaimed(&mut self.early));
+            p = self.requested.pop_front();
+            if p.is_none() && compute_free {
+                p = self.requested_compute.pop_front();
+            }
+            if p.is_none() {
+                p = unclaimed(&mut self.early);
+            }
+            if p.is_none() && compute_free {
+                p = unclaimed(&mut self.early_compute);
+            }
             if p.is_none() && self.slow_now < slow_limit {
                 p = unclaimed(&mut self.slow);
+                if let Some(q) = p.take_if(|q| q.graphics.is_none() && !compute_free) {
+                    self.slow.push_front(q);
+                }
                 if let Some(p) = &p {
                     p.was_slow.store(true, Ordering::Relaxed);
                     self.slow_now += 1;
@@ -355,6 +391,9 @@ impl Queue {
             }
         }
         let p = p?;
+        if p.graphics.is_none() {
+            self.compute_now += 1;
+        }
         p.queue_state.store(MAKING, Ordering::Relaxed);
         Some(p)
     }
@@ -421,6 +460,9 @@ fn workers() -> bool {
             std::thread::available_parallelism().map_or(2, |n| n.get()),
         );
         tracing::info!(workers, "pipeline workers");
+        if graphics_first() {
+            QUEUE.lock().unwrap_or_else(|e| e.into_inner()).compute_cap = workers.max(2) - 1;
+        }
         let screens = if screens_first() { SCREEN_WORKERS } else { 0 };
         for i in 0..workers + screens {
             let screens_only = i >= workers;
@@ -439,7 +481,10 @@ fn workers() -> bool {
                     }
                     loop {
                         let p = next(screens_only);
-                        p.make();
+                        {
+                            let _slot = ComputeSlot(p.graphics.is_none());
+                            p.make();
+                        }
                         if p.was_slow.load(Ordering::Relaxed) {
                             let mut queue = QUEUE.lock().unwrap_or_else(|e| e.into_inner());
                             queue.slow_now -= 1;
@@ -460,6 +505,20 @@ fn workers() -> bool {
         }
         running
     })
+}
+
+/// A compute pipeline's place in [`Queue::compute_now`], released on drop so
+/// a compiler panic cannot leak a compute slot.
+struct ComputeSlot(bool);
+
+impl Drop for ComputeSlot {
+    fn drop(&mut self) {
+        if self.0 {
+            let mut queue = QUEUE.lock().unwrap_or_else(|e| e.into_inner());
+            queue.compute_now -= 1;
+            AVAILABLE.notify_all();
+        }
+    }
 }
 
 /// The most pipelines waiting at once since the workers last ran out.
@@ -580,5 +639,28 @@ mod tests {
         assert!(Arc::ptr_eq(&queue.pop(true, 1).unwrap(), &screen));
         assert!(queue.pop(true, 1).is_none());
         assert!(Arc::ptr_eq(&queue.pop(false, 1).unwrap(), &world));
+    }
+
+    #[test]
+    fn graphics_go_first_and_compute_leaves_a_worker() {
+        let compute = || Arc::new(Pending::new(Vec::new(), None));
+        let graphics = || Arc::new(Pending::new(Vec::new(), Some(Box::default())));
+        let (asked_c, asked_g, early_c, early_g, long_c) = (compute(), graphics(), compute(), graphics(), compute());
+        let mut queue = Queue::new();
+        queue.compute_cap = 1;
+        assert_eq!(queue.push_as(&early_c, EARLY, false), Some(true));
+        assert_eq!(queue.push_as(&long_c, EARLY, true), Some(true));
+        assert_eq!(queue.push_as(&early_g, EARLY, false), Some(true));
+        assert_eq!(queue.push_as(&asked_c, REQUESTED, false), Some(true));
+        assert_eq!(queue.push_as(&asked_g, REQUESTED, false), Some(true));
+        assert!(Arc::ptr_eq(&queue.pop(false, 1).unwrap(), &asked_g));
+        assert!(Arc::ptr_eq(&queue.pop(false, 1).unwrap(), &asked_c));
+        assert!(Arc::ptr_eq(&queue.pop(false, 1).unwrap(), &early_g));
+        assert!(queue.pop(false, 1).is_none());
+        assert_eq!(queue.slow.len(), 1, "the slow compute one is left for later");
+        queue.compute_now -= 1;
+        assert!(Arc::ptr_eq(&queue.pop(false, 1).unwrap(), &early_c));
+        queue.compute_now -= 1;
+        assert!(Arc::ptr_eq(&queue.pop(false, 1).unwrap(), &long_c));
     }
 }
