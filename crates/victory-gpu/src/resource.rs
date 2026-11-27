@@ -1761,6 +1761,20 @@ pub(crate) fn room(memory: Option<[u64; 4]>) -> bool {
     }
 }
 
+/// Whether urgent one-shot material/skin-bake source textures may be created:
+/// ignores speculative `targets_room_kept()` and `card_room_kept()` deductions
+/// (which reserve 3+ GiB and starve skin bakes on 8 GiB cards like RX 6600) while
+/// still stopping at 96% of actual DXGI local VRAM budget to avoid paging.
+#[cfg(windows)]
+pub(crate) fn within_budget(memory: Option<[u64; 4]>) -> bool {
+    match memory {
+        Some([budget, used, ..]) => {
+            used.saturating_sub(crate::pool::texture_room()) < budget / 100 * 96
+        }
+        None => true,
+    }
+}
+
 /// The bytes of the card's memory the texture queue leaves free for
 /// render targets and other host copies the host itself writes that are
 /// not made yet: `VICTORY_CARD_ROOM_FOR_TARGETS_MB` (3,072; 0: none, as
@@ -2067,14 +2081,120 @@ pub(crate) fn card_accounting(room: bool, due: [u64; 5], never: Vec<(u64, u64)>,
 /// it; a thread that asked for it and has not yet recorded its use (which
 /// makes the list or the slot hold it) is protected by that idle time alone.
 /// Every caller uses it at once, within the title's call.
+/// Whether two half-open byte ranges share a byte: `[a_start, a_start +
+/// a_len)` and `[b_start, b_start + b_len)`. A range of no bytes shares
+/// none, and the ranges end at the last address there is.
+pub(crate) fn ranges_overlap(a_start: u64, a_len: u64, b_start: u64, b_len: u64) -> bool {
+    if a_len == 0 || b_len == 0 {
+        return false;
+    }
+    a_start < b_start.saturating_add(b_len) && b_start < a_start.saturating_add(a_len)
+}
+
+/// Whether [`let_go_idle`] and [`note_unmapped`] let host copies go at
+/// all: `VICTORY_TEXTURE_SWEEP=0` keeps every one.
+#[cfg(windows)]
+fn sweeping() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var_os("VICTORY_TEXTURE_SWEEP").is_none_or(|v| v != "0"))
+}
+
+/// The ranges of title memory the title unmapped since the last sweep,
+/// merged and sorted, or `all` when there were more of them than
+/// [`KEPT_RANGES`] allows and every placed texture's source must be
+/// assumed gone.
+#[cfg(windows)]
+#[derive(Default)]
+struct Unmapped {
+    /// Sorted, non-overlapping, non-adjacent `(start, len)` halves.
+    ranges: Vec<(u64, u64)>,
+    /// More ranges arrived than [`KEPT_RANGES`]: stop counting, assume all.
+    all: bool,
+}
+
+/// How many unmapped ranges are kept between sweeps. Past this the sweep
+/// treats every placed texture as due.
+#[cfg(any(windows, test))]
+const KEPT_RANGES: usize = 64;
+
+#[cfg(windows)]
+static UNMAPPED: std::sync::Mutex<Unmapped> = std::sync::Mutex::new(Unmapped {
+    ranges: Vec::new(),
+    all: false,
+});
+
+/// Whether `[start, start + len)` shares a byte with any recorded range.
+#[cfg(any(windows, test))]
+fn unmapped_due(ranges: &[(u64, u64)], start: u64, len: u64) -> bool {
+    ranges
+        .iter()
+        .any(|&(b_start, b_len)| ranges_overlap(start, len, b_start, b_len))
+}
+
+/// Records that the title unmapped or moved `[base, base + len)` of its
+/// memory (`crate::title_memory_remapped`): the host copies of placed
+/// textures filled from there have nothing left to come from.
+#[cfg(windows)]
+pub(crate) fn note_unmapped(base: u64, len: u64) {
+    if !sweeping() || len == 0 {
+        return;
+    }
+    let mut u = UNMAPPED.lock().unwrap_or_else(|e| e.into_inner());
+    if u.all {
+        return;
+    }
+    if merge_into(&mut u.ranges, base, len) {
+        u.all = true;
+        u.ranges = Vec::new();
+    }
+}
+
+/// Puts `[base, base + len)` into the sorted, merged `ranges`, joining what
+/// it overlaps or touches. Returns true when the cap [`KEPT_RANGES`] is exceeded.
+#[cfg(any(windows, test))]
+fn merge_into(ranges: &mut Vec<(u64, u64)>, base: u64, len: u64) -> bool {
+    if ranges.len() >= KEPT_RANGES {
+        return true;
+    }
+    let mut out = Vec::with_capacity(ranges.len() + 1);
+    let (mut start, mut end) = (base, base.saturating_add(len));
+    let mut put = false;
+    for &(b_start, b_len) in ranges.iter() {
+        let b_end = b_start.saturating_add(b_len);
+        if b_end < start {
+            out.push((b_start, b_len));
+        } else if b_start > end {
+            if !put {
+                out.push((start, end - start));
+                put = true;
+            }
+            out.push((b_start, b_len));
+        } else {
+            start = start.min(b_start);
+            end = end.max(b_end);
+        }
+    }
+    if !put {
+        out.push((start, end - start));
+    }
+    *ranges = out;
+    false
+}
+
+/// Takes what [`note_unmapped`] recorded, leaving nothing recorded.
+#[cfg(windows)]
+fn take_unmapped() -> Unmapped {
+    let mut u = UNMAPPED.lock().unwrap_or_else(|e| e.into_inner());
+    std::mem::take(&mut *u)
+}
+
 /// Called before a submission starts, by the thread that submits.
 /// `VICTORY_TEXTURE_SWEEP=0` lets nothing go.
 #[cfg(windows)]
 pub(crate) fn let_go_idle() {
     use std::sync::atomic::Ordering::Relaxed;
     const IDLE_FRAMES: u64 = 4;
-    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-    if !*ON.get_or_init(|| std::env::var_os("VICTORY_TEXTURE_SWEEP").is_none_or(|v| v != "0")) {
+    if !sweeping() {
         return;
     }
     // Copies replaced by ones with more levels, as any let go.
@@ -2101,19 +2221,38 @@ pub(crate) fn let_go_idle() {
         }
         _ => (crate::host::vram_idle_ms(memory), u64::MAX),
     };
+    let unmapped = take_unmapped();
+    let any_unmapped = unmapped.all || !unmapped.ranges.is_empty();
+    let is_unmapped = |r: &Resource| -> bool {
+        if !r.host.placed.load(Relaxed) {
+            return false;
+        }
+        if unmapped.all {
+            true
+        } else if unmapped.ranges.is_empty() {
+            false
+        } else {
+            let size = footprint(&r.desc).map_or(0, |f| f.size);
+            unmapped_due(&unmapped.ranges, r.data() as u64, size)
+        }
+    };
     // For the trail (`crate::host::trail`): how many went, their bytes,
     // and the first one.
     let (mut went, mut bytes, mut first) = (0u64, 0u64, None);
     let all = textures();
-    // With a limit, the longest idle first.
+    // With a limit, the longest idle first (and dead unmapped textures first).
     let mut by_age: Vec<(u64, usize)> = Vec::new();
     if most != u64::MAX {
         for &at in all.iter() {
             // SAFETY: as below.
             let r = unsafe { &*(at as *const Resource) };
             let used = r.host.used.load(Relaxed);
-            if used != 0 && fills(&r.desc) && crate::host::long_ago(used, idle_ms, IDLE_FRAMES) {
-                by_age.push((used & 0xffff_ffff, at));
+            if used != 0 && fills(&r.desc) {
+                if is_unmapped(r) {
+                    by_age.push((0, at));
+                } else if crate::host::long_ago(used, idle_ms, IDLE_FRAMES) {
+                    by_age.push((used & 0xffff_ffff, at));
+                }
             }
         }
         by_age.sort_unstable();
@@ -2127,7 +2266,7 @@ pub(crate) fn let_go_idle() {
     let whole = *WHOLE.get_or_init(|| std::env::var_os("VICTORY_TEXTURE_SWEEP").is_some_and(|v| v == "whole"));
     let part = if most != u64::MAX {
         0
-    } else if whole || idle_ms < 60_000 {
+    } else if whole || any_unmapped || idle_ms < 60_000 {
         usize::MAX
     } else {
         PART
@@ -2148,13 +2287,18 @@ pub(crate) fn let_go_idle() {
         let r = unsafe { &*(at as *const Resource) };
         // (Without its lock first: most were used lately or have none.)
         let used = r.host.used.load(Relaxed);
-        if used == 0 || !fills(&r.desc) || !crate::host::long_ago(used, idle_ms, IDLE_FRAMES) || crate::texture::host_wrote(at) {
+        let source_gone = is_unmapped(r);
+        if used == 0
+            || !fills(&r.desc)
+            || (!source_gone && !crate::host::long_ago(used, idle_ms, IDLE_FRAMES))
+            || crate::texture::host_wrote(at)
+        {
             continue;
         }
         let gone = {
             let mut made = r.host.made.lock().unwrap_or_else(|e| e.into_inner());
             let idle = made.as_ref().is_some_and(|(host, _)| {
-                crate::host::long_ago(r.host.used.load(Relaxed), idle_ms, IDLE_FRAMES)
+                (source_gone || crate::host::long_ago(r.host.used.load(Relaxed), idle_ms, IDLE_FRAMES))
                     && std::sync::Arc::strong_count(host) == 1
                     && crate::host::references(&host.texture) == 1
             });
@@ -4673,6 +4817,73 @@ float4 lit() : SV_Target { return 1.0; }
         // SAFETY: as above.
         let d = unsafe { more.texture.GetDesc() };
         assert_eq!((more.base, d.Width, d.MipLevels), (0, 256, 9));
-        assert!(more.serial != copy.serial && more.grown.load(std::sync::atomic::Ordering::Relaxed));
+        assert!((more.serial != copy.serial) && more.grown.load(std::sync::atomic::Ordering::Relaxed));
+    }
+
+    #[test]
+    fn unmapped_ranges_merge_whatever_order_they_arrive_in() {
+        let mut r = Vec::new();
+        assert!(!merge_into(&mut r, 100, 10));
+        assert_eq!(r, vec![(100, 10)]);
+        assert!(!merge_into(&mut r, 200, 10));
+        assert_eq!(r, vec![(100, 10), (200, 10)]);
+        assert!(!merge_into(&mut r, 0, 10));
+        assert_eq!(r, vec![(0, 10), (100, 10), (200, 10)]);
+        assert!(!merge_into(&mut r, 105, 10));
+        assert_eq!(r, vec![(0, 10), (100, 15), (200, 10)]);
+        assert!(!merge_into(&mut r, 115, 5));
+        assert_eq!(r, vec![(0, 10), (100, 20), (200, 10)]);
+        assert!(!merge_into(&mut r, 10, 90));
+        assert_eq!(r, vec![(0, 120), (200, 10)]);
+        assert!(!merge_into(&mut r, 119, 200));
+        assert_eq!(r, vec![(0, 319)]);
+    }
+
+    #[test]
+    fn unmapped_ranges_fall_back_to_everything_past_the_cap() {
+        let mut r = Vec::new();
+        for i in 0..KEPT_RANGES as u64 {
+            assert!(!merge_into(&mut r, i * 1024, 16), "range {i} fits");
+        }
+        assert_eq!(r.len(), KEPT_RANGES);
+        assert!(merge_into(&mut r, 1 << 40, 16), "one range past the cap must say so");
+        let mut r = Vec::new();
+        for i in 0..(KEPT_RANGES as u64 * 4) {
+            assert!(!merge_into(&mut r, 0, i + 1), "the same range grown is not a new range");
+        }
+        assert_eq!(r, vec![(0, KEPT_RANGES as u64 * 4)]);
+    }
+
+    #[test]
+    fn a_texture_is_due_only_when_an_unmapped_range_covers_it() {
+        let r = vec![(0x1000, 0x100), (0x2000, 0x100)];
+        assert!(unmapped_due(&r, 0x1000, 0x100), "the whole range");
+        assert!(unmapped_due(&r, 0x1080, 0x10), "a piece inside it");
+        assert!(unmapped_due(&r, 0x0F00, 0x200), "a range covering it");
+        assert!(unmapped_due(&r, 0x10F0, 0x20), "one byte of it");
+        assert!(!unmapped_due(&r, 0x1100, 0x100), "starting where it ends");
+        assert!(!unmapped_due(&r, 0x0F00, 0x100), "ending where it starts");
+        assert!(!unmapped_due(&r, 0x1500, 0x100), "in the gap between them");
+        assert!(!unmapped_due(&[], 0x1000, 0x100), "no ranges at all");
+        assert!(!unmapped_due(&r, 0x1000, 0), "a texture of no bytes");
+    }
+
+    #[test]
+    fn ranges_overlap_handles_boundaries_zero_len_and_overflow() {
+        assert!(!ranges_overlap(0, KIB_64, KIB_64, KIB_64));
+        assert!(!ranges_overlap(KIB_64, KIB_64, 0, KIB_64));
+        assert!(ranges_overlap(0, KIB_64, KIB_64 - 1, KIB_64));
+        assert!(ranges_overlap(KIB_64 - 1, KIB_64, 0, KIB_64));
+        assert!(ranges_overlap(0, 4 * KIB_64, KIB_64, KIB_64));
+        assert!(ranges_overlap(KIB_64, KIB_64, 0, 4 * KIB_64));
+        assert!(!ranges_overlap(0, 0, 0, KIB_64));
+        assert!(!ranges_overlap(0, KIB_64, 0, 0));
+        assert!(!ranges_overlap(0, 0, 0, 0));
+        assert!(!ranges_overlap(u64::MAX, 0, u64::MAX, 0));
+        assert!(!ranges_overlap(u64::MAX, u64::MAX, 0, 1));
+        assert!(!ranges_overlap(0, 1, u64::MAX, 1));
+        assert!(!ranges_overlap(u64::MAX, 1, u64::MAX, 1));
+        assert!(ranges_overlap(u64::MAX - 1, 1, u64::MAX - 1, 1));
+        assert!(ranges_overlap(u64::MAX - 1, u64::MAX, u64::MAX - 1, 1));
     }
 }

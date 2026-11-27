@@ -2356,7 +2356,12 @@ impl State {
         // makes room again: so the slots are still looked at (the pass
         // returned here, and a slot whose texture had been streamed out
         // kept its host copy for as long as the card was full).
-        let mut room = crate::resource::room(memory);
+        let baking = crate::texture::BAKING.get();
+        let mut room = if baking {
+            crate::resource::within_budget(memory)
+        } else {
+            crate::resource::room(memory)
+        };
         // Bytes uploaded by this pass since the card was last asked
         // whether it has room: asked again every 32 MiB (a pass may upload
         // 192 MB and more, and one asking a pass let the queue run some
@@ -2387,7 +2392,6 @@ impl State {
         if room {
             host.texture_slots_waiting(frame);
         }
-        let baking = crate::texture::BAKING.get();
         let (mut due, census) = host.texture_slots_due(frame, if baking { 1 << 16 } else { 4096 });
         // (Those that are due later after all that are due.)
         let on_time = due.len();
@@ -2807,7 +2811,12 @@ impl State {
             since_asked += bytes;
             if room && since_asked >= 32 << 20 {
                 since_asked = 0;
-                room = crate::resource::room(crate::host::host().and_then(|h| h.video_memory()));
+                let mem = crate::host::host().and_then(|h| h.video_memory());
+                room = if baking {
+                    crate::resource::within_budget(mem)
+                } else {
+                    crate::resource::room(mem)
+                };
             }
             HEAP_TEXTURE_BYTES.fetch_add(bytes, Ordering::Relaxed);
             HEAP_TEXTURES.fetch_add(1, Ordering::Relaxed);
@@ -3681,6 +3690,10 @@ impl State {
                 let used = group.entry(k);
                 match crate::descriptor::view(table + u64::from(k) * 32) {
                     Some(View::Constant(address, size)) => {
+                        if address == 0 || size == 0 {
+                            host.make_at(index, &View::Constant(0, 0));
+                            continue;
+                        }
                         // Renderer port 5: title memory in place is the
                         // card's to read where it is; nothing is copied.
                         if crate::port_cbv::in_place_on() {
@@ -3696,7 +3709,7 @@ impl State {
                             }
                         }
                         let Some((buffer, gpu, to)) = list.scratch_held(u64::from(size)) else {
-                            host.make_null(index);
+                            host.make_at(index, &View::Constant(0, 0));
                             continue;
                         };
                         let slot = (std::ptr::from_ref(heap) as usize, index);

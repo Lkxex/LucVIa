@@ -73,17 +73,11 @@ fn sample_commit(now: u64) -> u64 {
 }
 
 fn has_upload_reserve(commit: u64, bake: bool) -> bool {
-    // Keep a protective floor against Rust/game OOM aborts without starving
-    // bindless world textures or one-shot ped decoration bakes when steady-state
-    // commit headroom sits in the 1-4 GiB range on 32 GiB hosts.
-    commit >= if bake { 256 * MIB } else { 512 * MIB }
+    commit >= if bake { 128 * MIB } else { 192 * MIB }
 }
 
 fn has_growth_reserve(commit: u64, bake: bool) -> bool {
-    // Growing a fresh 64 MiB upload block for speculative bindless prefetch
-    // requires more headroom than reusing slices already committed inside the
-    // staging pool.
-    commit >= if bake { 256 * MIB } else { 1024 * MIB }
+    commit >= if bake { 128 * MIB } else { 384 * MIB }
 }
 
 /// Leave commit for game allocations and submissions already in flight while

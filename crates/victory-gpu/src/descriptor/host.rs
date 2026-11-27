@@ -4315,6 +4315,9 @@ fn make_twinned(
     let device = &host.device;
     match view {
         &View::Constant(address, size) => {
+            if address == 0 || size == 0 {
+                return None;
+            }
             let shadow = crate::shadow::find(address, u64::from(size))?;
             let gpu = shadow.gpu(address);
             if crate::port_cbv::on() {
@@ -6042,6 +6045,18 @@ mod tests {
         let last = first + heap.dynamic - 1;
         heap.release(last, 1);
         assert_eq!(heap.dynamic(2), None);
+    }
+
+    #[test]
+    fn null_cbv_does_not_allocate_shadow_at_zero() {
+        let Some(heap) = HostHeap::new(false, 4) else {
+            return;
+        };
+        assert!(make(&View::Constant(0, 0), heap.cpu(0)).is_none());
+        assert!(make(&View::Constant(0, 256), heap.cpu(0)).is_none());
+        assert!(make(&View::Constant(0x1000, 0), heap.cpu(0)).is_none());
+        heap.make_at(0, &View::Constant(0, 0));
+        assert!(heap.kept[0].lock().unwrap().is_none());
     }
 }
 
