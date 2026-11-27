@@ -424,7 +424,12 @@ pub(crate) fn staging(host: &crate::host::Host, bytes: u64) -> Option<(StagingPi
 struct Reclaim {
     methods: &'static [*const (); 3],
     references: AtomicU32,
-    piece: Piece,
+    backing: Backing,
+}
+
+enum Backing {
+    Placed(Piece),
+    Reserved { _tiles: std::sync::Arc<crate::tiles::Tiled> },
 }
 
 struct Methods([*const (); 3]);
@@ -461,8 +466,10 @@ unsafe extern "system" fn release(this: *mut c_void) -> u32 {
         let left = (*this.cast::<Reclaim>()).references.fetch_sub(1, Ordering::AcqRel) - 1;
         if left == 0 {
             let gone = Box::from_raw(this.cast::<Reclaim>());
-            HELD.fetch_sub(gone.piece.len, Ordering::Relaxed);
-            lock(&TEXTURES).give(gone.piece, now());
+            if let Backing::Placed(piece) = gone.backing {
+                HELD.fetch_sub(piece.len, Ordering::Relaxed);
+                lock(&TEXTURES).give(piece, now());
+            }
         }
         left
     }
@@ -626,17 +633,30 @@ pub(crate) fn begun_before(texture: &ID3D12Resource) -> Option<u64> {
 
 /// Makes `texture` give `piece` back when the last reference to it goes.
 fn give_back_with(texture: &ID3D12Resource, piece: Piece) {
+    retain_backing(texture, Backing::Placed(piece));
+}
+
+/// Bind the tile mappings to the resource's final COM release. Descriptors
+/// and recorded lists can still hold the resource after `HostTexture` is gone.
+pub(crate) fn keep_tiles(texture: &ID3D12Resource, tiles: &std::sync::Arc<crate::tiles::Tiled>) -> bool {
+    retain_backing(texture, Backing::Reserved { _tiles: tiles.clone() })
+}
+
+fn retain_backing(texture: &ID3D12Resource, backing: Backing) -> bool {
     const KEY: GUID = GUID::from_u128(0x6f0e2f0c_5a59_4b1e_9a3f_7f4d2c9be713);
-    let made = Box::into_raw(Box::new(Reclaim { methods: &RECLAIM.0, references: AtomicU32::new(1), piece }));
+    let placed = matches!(&backing, Backing::Placed(_));
+    let made = Box::into_raw(Box::new(Reclaim { methods: &RECLAIM.0, references: AtomicU32::new(1), backing }));
     // SAFETY: a COM object of ours with one reference, which this takes and
     // drops at the end; the texture takes its own.
     unsafe {
         let object = IUnknown::from_raw(made.cast());
-        if texture.SetPrivateDataInterface(&KEY, &object).is_err() {
+        let retained = texture.SetPrivateDataInterface(&KEY, &object).is_ok();
+        if !retained && placed {
             // Never given back: the piece stays taken, nothing is reused
             // under a texture that may be alive.
             std::mem::forget(object);
         }
+        retained
     }
 }
 

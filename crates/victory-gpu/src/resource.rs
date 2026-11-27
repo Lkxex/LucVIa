@@ -1180,7 +1180,7 @@ pub(crate) struct HostTexture {
     /// Made without memory of its own (`crate::tiles`): the tiles its
     /// levels have been given. Its `bytes` are 0: what it holds of the card
     /// is counted there.
-    pub(crate) tiled: Option<crate::tiles::Tiled>,
+    pub(crate) tiled: Option<std::sync::Arc<crate::tiles::Tiled>>,
     /// The title's level its level 0 is ([`held_only`]): larger levels have
     /// no place in it.
     pub(crate) base: u32,
@@ -1613,7 +1613,10 @@ fn hosted(this: This, make: bool) -> Option<Made> {
             let cut = reserved
                 .as_ref()
                 .zip(crate::host::host())
-                .and_then(|(t, host)| crate::tiles::Tiled::make(&host.device, t, u32::from(r.desc.mip_levels)));
+                .and_then(|(t, host)| {
+                    let tiles = std::sync::Arc::new(crate::tiles::Tiled::make(&host.device, t, u32::from(r.desc.mip_levels))?);
+                    crate::pool::keep_tiles(t, &tiles).then_some(tiles)
+                });
             // (Both or neither: a reserved texture the card will not cut
             // into tiles is dropped here, and the old kind is made below.)
             if cut.is_some() {
@@ -2515,7 +2518,7 @@ impl HostTexture {
     fn new_tiled(
         texture: windows::Win32::Graphics::Direct3D12::ID3D12Resource,
         state: u32,
-        tiled: crate::tiles::Tiled,
+        tiled: std::sync::Arc<crate::tiles::Tiled>,
     ) -> HostTexture {
         HOST_TEXTURES[0].fetch_add(1, std::sync::atomic::Ordering::Relaxed);
         // SAFETY: a live texture.
@@ -2797,7 +2800,7 @@ unsafe impl Sync for OnDemand {}
 #[cfg(windows)]
 impl OnDemand {
     pub(crate) fn tiled(&self) -> Option<&crate::tiles::Tiled> {
-        self.0.tiled.as_ref()
+        self.0.tiled.as_deref()
     }
 
     /// [`crate::tiles::Tiled::uploaded`]; `memory`: where the texture's
@@ -4807,6 +4810,16 @@ float4 lit() : SV_Target { return 1.0; }
         // SAFETY: the texture is live.
         let host_desc = unsafe { texture.GetDesc() };
         assert_eq!(host_desc.Layout, D3D12_TEXTURE_LAYOUT_64KB_UNDEFINED_SWIZZLE);
+        let host = crate::host::host().unwrap();
+        let tiles = std::sync::Arc::new(crate::tiles::Tiled::make(&host.device, &texture, 11).expect("texture tiles"));
+        let live = std::sync::Arc::downgrade(&tiles);
+        assert!(crate::pool::keep_tiles(&texture, &tiles));
+        let recorded_copy = texture.clone();
+        drop(tiles);
+        drop(texture);
+        assert!(live.upgrade().is_some());
+        drop(recorded_copy);
+        assert!(live.upgrade().is_none());
     }
 
     /// A placed texture viewed from a later level has a host copy of that
