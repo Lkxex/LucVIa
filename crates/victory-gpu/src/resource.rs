@@ -1726,8 +1726,8 @@ fn texture_floor_bytes(vram_budget: Option<u64>) -> u64 {
 /// shaders that pick textures by index (`draw.rs` `heap_textures`): always
 /// up to [`texture_floor_bytes`] bytes of them, beyond that while the card's
 /// memory in use by this process is under nine tenths of the budget the system
-/// gives it ([`room_percent`] says another share; `VICTORY_TEXTURE_BUDGET_MB`
-/// sets a limit on those copies' bytes instead). Past the budget the system moves the card's memory into the PC's,
+/// gives it ([`room_percent`] says another share). `VICTORY_TEXTURE_BUDGET_MB`
+/// can further bound the bytes of those copies. Past the budget the system moves the card's memory into the PC's,
 /// which ended runs 20 and 24.
 #[cfg(windows)]
 pub(crate) fn room(memory: Option<[u64; 4]>) -> bool {
@@ -1736,28 +1736,33 @@ pub(crate) fn room(memory: Option<[u64; 4]>) -> bool {
     static LIMIT: std::sync::OnceLock<Option<u64>> = std::sync::OnceLock::new();
     let limit = *LIMIT.get_or_init(|| {
         let mb = std::env::var("VICTORY_TEXTURE_BUDGET_MB").ok()?;
-        mb.trim().parse::<u64>().ok().map(|mb| mb << 20)
+        mb.trim().parse::<u64>().ok().map(|mb| mb.saturating_mul(1 << 20))
     });
     // (With the tiles of the copies made level by level, whose own bytes
     // count as none: `crate::tiles`.)
     let filled = KINDS[1].load(Relaxed) + crate::tiles::given_total();
-    if let Some(limit) = limit {
-        return filled < limit;
+    if limit.is_some_and(|limit| filled >= limit) {
+        return false;
     }
     let floor = texture_floor_bytes(memory.map(|[budget, ..]| budget));
-    if filled < floor {
-        return true;
-    }
     match memory {
         // What is kept for card copies of title buffers not made yet
         // (`crate::shadow::card_room_kept`) and for the render targets a
         // world makes in its first frame ([`targets_room_kept`]) counts as
         // used.
-        Some([budget, used, ..]) => {
-            used.saturating_sub(crate::pool::texture_room()) + crate::shadow::card_room_kept() + targets_room_kept()
-                < budget / 100 * room_percent()
+        Some([budget, used, ..]) if budget != 0 => {
+            if used >= budget {
+                return false;
+            }
+            if filled < floor && limit.is_none() {
+                return true;
+            }
+            let needed = used.saturating_sub(crate::pool::texture_room())
+                .saturating_add(crate::shadow::card_room_kept())
+                .saturating_add(targets_room_kept());
+            needed < budget / 100 * room_percent()
         }
-        None => filled < WITHOUT_BUDGET,
+        _ => filled < limit.unwrap_or(WITHOUT_BUDGET),
     }
 }
 
@@ -1769,7 +1774,7 @@ pub(crate) fn room(memory: Option<[u64; 4]>) -> bool {
 pub(crate) fn within_budget(memory: Option<[u64; 4]>) -> bool {
     match memory {
         Some([budget, used, ..]) => {
-            used.saturating_sub(crate::pool::texture_room()) < budget / 100 * 96
+            used < budget && used.saturating_sub(crate::pool::texture_room()) < budget / 100 * 96
         }
         None => true,
     }
@@ -2686,7 +2691,8 @@ fn host_texture_as(
     // A texture the title fills, whose every subresource is uploaded before
     // anything reads it: cut from a block (what the piece held before shows
     // in no texel).
-    if fills(desc)
+    if !reserved
+        && fills(desc)
         && d.sample_count <= 1
         && clear_value.is_none()
         && texture_layout(desc).is_some_and(|t| !t.planes[0].layout.desc.swizzle.xor())
@@ -4785,6 +4791,22 @@ float4 lit() : SV_Target { return 1.0; }
         assert_eq!(texture_floor_bytes(Some(12 * GIB)), 2 * GIB);
         assert_eq!(texture_floor_bytes(Some(24 * GIB)), 2 * GIB);
         assert_eq!(texture_floor_bytes(Some(32 * GIB)), 2 * GIB);
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn streamed_texture_requests_a_reserved_host_resource() {
+        use windows::Win32::Graphics::Direct3D12::D3D12_TEXTURE_LAYOUT_64KB_UNDEFINED_SWIZZLE;
+        if !crate::tiles::wanted() {
+            return;
+        }
+        let words = [3u32, 0, 0, 0, 1024, 0, 1024, 0x0b_0001, 28, 1, 0, 0x105, 0, 0];
+        // SAFETY: these words hold the console's 56-byte ResourceDesc.
+        let desc = unsafe { words.as_ptr().cast::<ResourceDesc>().read_unaligned() };
+        let texture = host_texture_as(&desc, 0, std::ptr::null(), true).expect("reserved host texture");
+        // SAFETY: the texture is live.
+        let host_desc = unsafe { texture.GetDesc() };
+        assert_eq!(host_desc.Layout, D3D12_TEXTURE_LAYOUT_64KB_UNDEFINED_SWIZZLE);
     }
 
     /// A placed texture viewed from a later level has a host copy of that
