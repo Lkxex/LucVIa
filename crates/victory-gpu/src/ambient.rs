@@ -403,6 +403,10 @@ void raise(uint3 at : SV_DispatchThreadID) {
     found = clamp(found, 0.2 * all, 2.5 * all);
     found = lerp(found, cells[CELLS].rgb, 0.2) * level * open;
     float3 was = unpack(light[p]);
+    // Magenta/violet garbage the probes' memory held (green far under red and
+    // blue): dropped before luminance capping so lit surfaces stay clean.
+    if (was.g < 0.5 * min(was.r, was.b) && max(was.r, was.b) > 0.02) was = 0.0;
+    if (was.b > 2.5 * was.g && was.b > was.r && was.b > 0.02) was = 0.0;
     float left = dot(was, LUMA);
     // What the program left counts as far as it can be true: the sky's light
     // outdoors, not the blocks of other memory.
@@ -488,15 +492,45 @@ fn make(device: &ID3D12Device, buffer: impl Fn(u64) -> Option<ID3D12Resource>) -
     })
 }
 
+static PASS: OnceLock<Option<Pass>> = OnceLock::new();
+
+fn build() -> Option<Pass> {
+    let host = host()?;
+    make(&host.device, |bytes| host.uav_buffer(bytes))
+        .inspect_err(|e| tracing::warn!(error = %e, "no stand-in for the indirect light"))
+        .ok()
+}
+
+/// Whether the passes are made by a thread of ours and left out until they
+/// are (`VICTORY_AMBIENT_ASIDE=1`), preventing cold-cache driver compiles from
+/// stalling the list thread past the title's 30 s watchdog.
+fn aside() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| std::env::var_os("VICTORY_AMBIENT_ASIDE").is_some_and(|v| v == "1"))
+}
+
 fn pass() -> Option<&'static Pass> {
-    static PASS: OnceLock<Option<Pass>> = OnceLock::new();
-    PASS.get_or_init(|| {
-        let host = host()?;
-        make(&host.device, |bytes| host.uav_buffer(bytes))
-            .inspect_err(|e| tracing::warn!(error = %e, "no stand-in for the indirect light"))
-            .ok()
-    })
-    .as_ref()
+    if !aside() {
+        return PASS.get_or_init(build).as_ref();
+    }
+    static ASKED: std::sync::Once = std::sync::Once::new();
+    ASKED.call_once(|| {
+        let made = std::thread::Builder::new()
+            .name("victory-ambient".into())
+            .spawn(|| {
+                let began = std::time::Instant::now();
+                PASS.get_or_init(build);
+                tracing::info!(
+                    ms = began.elapsed().as_millis() as u64,
+                    "the passes of the stand-in for the indirect light are made"
+                );
+            });
+        if let Err(e) = made {
+            tracing::warn!(error = %e, "no thread to make the stand-in for the indirect light");
+            let _ = PASS.set(None);
+        }
+    });
+    PASS.get()?.as_ref()
 }
 
 /// The probe's sums and the cells (with the slow mean), once the passes are

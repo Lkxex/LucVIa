@@ -61,7 +61,7 @@ RWByteAddressBuffer dst_args : register(u0);
 // The list's work so far (vertex instances, threads): past the budget,
 // records run empty.
 RWByteAddressBuffer budget : register(u1);
-static const uint BUDGET = 1u << 27;
+static const uint BUDGET = 1u << 30;
 // The vertices or indices an instance from which a draw record runs empty.
 static const uint MOST_DRAW = 1u << 23;
 // Groups of one dispatch; more run empty.
@@ -2386,7 +2386,7 @@ void main(uint3 g : SV_GroupID, uint i : SV_GroupIndex) {
         const KIND_INDEXED: u32 = 1;
         const STRIDE: u32 = 24; // 5 indexed-draw words + 1 trailing custom word
         const RECORDS: u32 = 128; // 2 waves of 64: old InterlockedAdd wrapped 2^32 at 64!
-        const BUDGET_CAP: u32 = 1 << 27;
+        const BUDGET_CAP: u32 = 1 << 30;
 
         let total_bytes = (STRIDE * RECORDS) as usize;
         let (src_buf, src_ptr, _) = warp.shared_buffer(total_bytes as u64);
@@ -2475,7 +2475,7 @@ void main(uint3 g : SV_GroupID, uint i : SV_GroupIndex) {
             assert_eq!(rec[4], 5000 + i as u32);
             assert_eq!(rec[5], 0xCAFE_0000 | (i as u32));
         }
-        assert_eq!((kept, zeroed), (2, (RECORDS as usize) - 2));
+        assert_eq!((kept, zeroed), (16, (RECORDS as usize) - 16));
     }
 
     /// Exercises `HostList::indirect_scratch`, `bound`, the scratch buffer's
@@ -2609,7 +2609,7 @@ void main(uint3 g : SV_GroupID, uint i : SV_GroupIndex) {
         let clamp = make_from(&warp.device, &source).expect("the clamp must compile on WARP");
         const KIND_DRAW: u32 = 0;
         const STRIDE: u32 = 16;
-        const BUDGET_CAP: u32 = 1 << 27;
+        const BUDGET_CAP: u32 = 1 << 30;
         let counts = [100u32, 250, 50, 100];
         let total = counts.len() * STRIDE as usize;
         let (src_buf, src_ptr, _) = warp.shared_buffer(total as u64);
@@ -3153,9 +3153,15 @@ void main(uint3 group : SV_GroupID, uint3 thread : SV_DispatchThreadID) {
             return;
         };
         let pass = make_from(&warp.device, batch::SOURCE).expect("the batched clamp must compile on WARP");
-        const BUDGET: u32 = 1 << 27;
-        // 2^26 vertices each, as much as a draw is let run: two fill it.
-        for (times, records, filled) in [(1u32, 3u64, 2usize), (2, 1, 1), (1, 1, 1), (3, 1, 0)] {
+        const BUDGET: u32 = 1 << 30;
+        const FIT: u32 = BUDGET / (1 << 26);
+        let over = if rest() == 1 { BUDGET } else { 0 };
+        for (times, records, filled, charged) in [
+            (1u32, u64::from(FIT) + 1, FIT as usize, BUDGET),
+            (2, 1, 1, 2 * (1 << 26)),
+            (1, 1, 1, 1 << 26),
+            (FIT + 1, 1, 0, over),
+        ] {
             let (_src, src_ptr, src_gpu) = warp.shared_buffer(64 << 10);
             let (_budget, budget_ptr, budget_gpu) = warp.shared_buffer(256);
             let (back, back_ptr, _) = warp.shared_buffer(1024);
@@ -3180,7 +3186,7 @@ void main(uint3 group : SV_GroupID, uint3 thread : SV_DispatchThreadID) {
             // SAFETY: an open list; the records are readable as arguments.
             unsafe {
                 warp.list.ResourceBarrier(&[transition(&dst, D3D12_RESOURCE_STATE_INDIRECT_ARGUMENT, D3D12_RESOURCE_STATE_COPY_SOURCE)]);
-                warp.list.CopyBufferRegion(&back, 0, &dst, 0, 256);
+                warp.list.CopyBufferRegion(&back, 0, &dst, 0, 1024);
             }
             warp.submit_and_wait();
             // SAFETY: the list has run; mapped words.
@@ -3192,7 +3198,7 @@ void main(uint3 group : SV_GroupID, uint3 thread : SV_DispatchThreadID) {
             };
             assert_eq!(out.iter().filter(|&&v| v == 1 << 22).count(), filled, "{times} times {records}: {out:?}");
             assert!(out.iter().all(|&v| v == 0 || v == 1 << 22));
-            assert_eq!(spent, BUDGET.min((1 << 26) * times * records as u32));
+            assert_eq!(spent, charged, "{times} times {records}");
         }
     }
 
