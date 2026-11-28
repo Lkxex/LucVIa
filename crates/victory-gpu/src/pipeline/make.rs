@@ -307,6 +307,8 @@ struct Queue {
     /// being made ([`slow_limit`]).
     slow: VecDeque<Arc<Pending>>,
     slow_now: usize,
+    /// How many non-screen general workers are currently compiling a pipeline.
+    active_now: usize,
     requested: VecDeque<Arc<Pending>>,
     /// Compute pipelines, after the graphics ones of the same list.
     requested_compute: VecDeque<Arc<Pending>>,
@@ -324,6 +326,7 @@ impl Queue {
             early: VecDeque::new(),
             slow: VecDeque::new(),
             slow_now: 0,
+            active_now: 0,
             requested: VecDeque::new(),
             requested_compute: VecDeque::new(),
             early_compute: VecDeque::new(),
@@ -361,7 +364,21 @@ impl Queue {
         Some(prev == NOT_QUEUED)
     }
 
+    #[cfg(test)]
     fn pop(&mut self, screens_only: bool, slow_limit: usize) -> Option<Arc<Pending>> {
+        self.pop_with(screens_only, slow_limit, usize::MAX, true)
+    }
+
+    fn pop_with(
+        &mut self,
+        screens_only: bool,
+        slow_limit: usize,
+        active_limit: usize,
+        allow_prewarm: bool,
+    ) -> Option<Arc<Pending>> {
+        if !screens_only && self.active_now >= active_limit.max(1) {
+            return None;
+        }
         // An early entry can have been promoted and claimed already.
         let unclaimed = |list: &mut VecDeque<Arc<Pending>>| {
             std::iter::from_fn(|| list.pop_front()).find(|p| p.queue_state.load(Ordering::Relaxed) == EARLY)
@@ -373,24 +390,27 @@ impl Queue {
             if p.is_none() && compute_free {
                 p = self.requested_compute.pop_front();
             }
-            if p.is_none() {
+            if p.is_none() && allow_prewarm {
                 p = unclaimed(&mut self.early);
-            }
-            if p.is_none() && compute_free {
-                p = unclaimed(&mut self.early_compute);
-            }
-            if p.is_none() && self.slow_now < slow_limit {
-                p = unclaimed(&mut self.slow);
-                if let Some(q) = p.take_if(|q| q.graphics.is_none() && !compute_free) {
-                    self.slow.push_front(q);
+                if p.is_none() && compute_free {
+                    p = unclaimed(&mut self.early_compute);
                 }
-                if let Some(p) = &p {
-                    p.was_slow.store(true, Ordering::Relaxed);
-                    self.slow_now += 1;
+                if p.is_none() && self.slow_now < slow_limit {
+                    p = unclaimed(&mut self.slow);
+                    if let Some(q) = p.take_if(|q| q.graphics.is_none() && !compute_free) {
+                        self.slow.push_front(q);
+                    }
+                    if let Some(p) = &p {
+                        p.was_slow.store(true, Ordering::Relaxed);
+                        self.slow_now += 1;
+                    }
                 }
             }
         }
         let p = p?;
+        if !screens_only {
+            self.active_now += 1;
+        }
         if p.graphics.is_none() {
             self.compute_now += 1;
         }
@@ -428,13 +448,37 @@ fn start(p: &Arc<Pending>, priority: u8) {
 /// Workers that make passes over the screen alone, besides the others.
 const SCREEN_WORKERS: usize = 2;
 
-fn next(screens_only: bool) -> Arc<Pending> {
+/// Wakes sleeping pipeline workers when host memory pressure clears so deferred
+/// speculative prewarming (`early` / `slow`) can resume.
+pub(crate) fn wake_workers() {
+    AVAILABLE.notify_all();
+}
+
+fn next(screens_only: bool, total_workers: usize) -> Arc<Pending> {
     let mut queue = QUEUE.lock().unwrap_or_else(|e| e.into_inner());
     loop {
-        if let Some(p) = queue.pop(screens_only, slow_limit()) {
+        let (active_limit, allow_prewarm) = if screens_only {
+            (usize::MAX, false)
+        } else {
+            crate::residency::pipeline_limits(total_workers)
+        };
+        if let Some(p) = queue.pop_with(screens_only, slow_limit(), active_limit, allow_prewarm) {
             return p;
         }
-        queue = AVAILABLE.wait(queue).unwrap_or_else(|e| e.into_inner());
+        let throttled = !screens_only
+            && ((!allow_prewarm && (!queue.early.is_empty() || !queue.early_compute.is_empty() || !queue.slow.is_empty()))
+                || (queue.active_now >= active_limit.max(1)
+                    && (!queue.screen.is_empty()
+                        || !queue.requested.is_empty()
+                        || !queue.requested_compute.is_empty())));
+        queue = if throttled {
+            AVAILABLE
+                .wait_timeout(queue, Duration::from_millis(250))
+                .unwrap_or_else(|e| e.into_inner())
+                .0
+        } else {
+            AVAILABLE.wait(queue).unwrap_or_else(|e| e.into_inner())
+        };
     }
 }
 
@@ -480,20 +524,25 @@ fn workers() -> bool {
                         let _ = SetThreadPriority(GetCurrentThread(), priority);
                     }
                     loop {
-                        let p = next(screens_only);
+                        let p = next(screens_only, workers);
                         {
                             let _slot = ComputeSlot(p.graphics.is_none());
                             p.make();
                         }
-                        if p.was_slow.load(Ordering::Relaxed) {
+                        if !screens_only || p.was_slow.load(Ordering::Relaxed) {
                             let mut queue = QUEUE.lock().unwrap_or_else(|e| e.into_inner());
-                            queue.slow_now -= 1;
+                            if !screens_only {
+                                queue.active_now = queue.active_now.saturating_sub(1);
+                            }
+                            if p.was_slow.load(Ordering::Relaxed) {
+                                queue.slow_now = queue.slow_now.saturating_sub(1);
+                            }
                             AVAILABLE.notify_all();
                         }
                         if WAITING.fetch_sub(1, Ordering::Relaxed) == 1 {
                             drained();
                         } else {
-                            super::library::save(false);
+                            super::library::save_while_busy();
                         }
                     }
                 });

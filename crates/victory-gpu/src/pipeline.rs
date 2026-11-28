@@ -810,6 +810,12 @@ pub fn save_pipeline_cache() {
     known::flush();
 }
 
+/// Wakes sleeping pipeline workers when host memory pressure clears.
+#[cfg(windows)]
+pub(crate) fn wake_workers() {
+    make::wake_workers();
+}
+
 #[cfg(test)]
 mod tests {
     #[cfg(all(windows, feature = "diagnostics"))]
