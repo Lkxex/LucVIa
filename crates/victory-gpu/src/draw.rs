@@ -453,6 +453,7 @@ fn in_place_indirect(arguments: u64, kind: u32) {
 
 /// With the frame line: indirect executions with arguments in place per
 /// frame over `frames`, and the ranges most of them came from.
+#[allow(dead_code)]
 pub(crate) fn in_place_indirect_line(frames: f64) {
     let [all, alone] = [0, 1].map(|i| IN_PLACE_INDIRECT[i].swap(0, Ordering::Relaxed));
     if all == 0 {

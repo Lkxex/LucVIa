@@ -163,7 +163,7 @@ fn lay_out(places: &mut [Place], gap: usize) -> Vec<Span> {
     let mut end = 0u64;
     for i in order {
         let p = places[i];
-        let mirrored = gap > 0 && (!p.slot || p.src % 256 == 0);
+        let mirrored = gap > 0 && (!p.slot || p.src.is_multiple_of(256));
         let joins = open
             && mirrored
             && spans.last().is_some_and(|s| {

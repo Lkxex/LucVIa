@@ -124,6 +124,7 @@ fn next_pressure_with_non_local(was: bool, physical: u64, commit: u64, non_local
     }
 }
 
+#[cfg_attr(not(test), allow(dead_code))]
 fn next_pressure(was: bool, physical: u64, commit: u64) -> bool {
     next_pressure_with_non_local(was, physical, commit, u64::MAX)
 }

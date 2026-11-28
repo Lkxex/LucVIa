@@ -6741,8 +6741,8 @@ mod window_tests {
     #[test]
     fn big_compare_first_slice_cut_saturates_for_unaligned_copy() {
         let start = 0x0012_3456_8000usize;
-        let (from, to, threads) = (0usize, 48usize << 20, 3usize);
-        let at = from + (to - from) / threads * 0;
+        let (from, _to, _threads) = (0usize, 48usize << 20, 3usize);
+        let at = from;
         let cut0 = at.saturating_sub((start + at) % super::PIECE).max(from);
         assert_eq!(cut0, 0);
     }
