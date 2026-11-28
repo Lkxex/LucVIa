@@ -59,7 +59,7 @@ Default settings in [`scripts/play-lucvia.ps1`](scripts/play-lucvia.ps1) are tun
 | `VICTORY_EARLY_DEPTH` | `0` | Keeps default depth behavior for transparent & hair passes |
 | `VICTORY_BVH_BUILDER` | `0` | Disables heavy RT BVH rebuilds; pairs with `VICTORY_AMBIENT` (`1.05`) & `VICTORY_AMBIENT_AIR` (`1.25`) |
 | `VICTORY_UPSCALER` | `6` | Rockstar native TAAU temporal upscaling + `VICTORY_SHARPEN=0.35` |
-| `VICTORY_LATE_WAIT` / `VICTORY_RELAY` | `2` / `0` | Overlapped CPU/GPU execution without async readback VRAM overhead |
+| `VICTORY_LATE_WAIT` / `VICTORY_RELAY` | `0` / `0` (`Stable`), `2` / `2` (`Fast`) | Synchronous ring safety with `VICTORY_PORT_CONSTANTS=1` in `Stable`; full async relay in `Fast` |
 | `VICTORY_MESH_LAUNCH` | `1` | Card-side indirect mesh bounding via amplification stage |
 | `VICTORY_RESIDENCY` / `VICTORY_RESIDENCY_LIMITED` | `1` / `1` | Keeps system RAM & WDDM non-local shared memory safe on 16 GB hosts |
 | `VICTORY_D3D12_DRED` | `light` | Lightweight DRED diagnostics without excessive memory tax |

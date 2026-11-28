@@ -582,6 +582,9 @@ pub(crate) struct State {
     /// The records clamped in a batch, if later executions may still read
     /// them ([`batches`]).
     batch: Option<Batch>,
+    /// True when a buffer-writing shader ran since the last UAV barrier before
+    /// an amplification-stage mesh launch (`VICTORY_MESH_LAUNCH=1`).
+    launch_uav_dirty: bool,
     /// The user data bound last, of the last stage that has some (for the
     /// report of a removed device, `crate::host::indirects`).
     #[cfg(feature = "diagnostics")]
@@ -1225,6 +1228,7 @@ impl State {
         self.depth_bounds = None;
         self.window = None;
         self.batch = None;
+        self.launch_uav_dirty = false;
         #[cfg(feature = "diagnostics")]
         self.user.clear();
         self.ambient_tables.clear();
@@ -4339,6 +4343,7 @@ impl State {
     /// Shaders that can write buffers were recorded: arguments may be others
     /// from here on.
     fn buffers_written(&mut self) {
+        self.launch_uav_dirty = true;
         match &mut self.batch {
             Some(batch) if batches() == 2 => batch.wrote = true,
             batch => *batch = None,
@@ -4364,6 +4369,7 @@ impl State {
         self.last_depth_state = 0;
         self.window = None;
         self.batch = None;
+        self.launch_uav_dirty = false;
     }
 
     /// The title waits for earlier work (a barrier or a pipeline sync).
@@ -4528,13 +4534,32 @@ impl State {
             && let Some(launch) = &p.launch
         {
             let offset = args.offset(arguments);
-            if !offset.is_multiple_of(4) {
-                why("a mesh record not 4-byte aligned");
+            // SAFETY: `args.buffer` is a live D3D12 resource. Root SRVs have no
+            // `NumElements` clamp on RDNA2, so `record.Load3(0)` requires 12 bytes
+            // strictly inside the underlying buffer width.
+            let width = unsafe { args.buffer.GetDesc() }.Width;
+            if !offset.is_multiple_of(4) || offset.checked_add(12).is_none_or(|end| end > width) {
+                why("a mesh record not 4-byte aligned or past buffer end");
                 return false;
             }
             self.window = None;
             args.refresh(list, arguments, len);
             list.buffer_read(&args.buffer);
+            if self.launch_uav_dirty || ordered {
+                self.launch_uav_dirty = false;
+                let uav = D3D12_RESOURCE_BARRIER {
+                    Type: D3D12_RESOURCE_BARRIER_TYPE_UAV,
+                    Flags: D3D12_RESOURCE_BARRIER_FLAG_NONE,
+                    Anonymous: D3D12_RESOURCE_BARRIER_0 {
+                        UAV: std::mem::ManuallyDrop::new(D3D12_RESOURCE_UAV_BARRIER {
+                            pResource: std::mem::ManuallyDrop::new(None),
+                        }),
+                    },
+                };
+                // SAFETY: an open list; global UAV barrier ensures RDNA2 compute
+                // writes to indirect records are visible to the AS `Load3`.
+                unsafe { list.list.barriers(&[uav]) };
+            }
             if !self.prepare_for(list, false, true) {
                 why("prepare failed");
                 return false;

@@ -145,7 +145,7 @@ if ($Profile -eq 'Stable') {
     $env:VICTORY_UPLOAD_AHEAD         = '0'
     $env:VICTORY_UP_QUEUE             = '0'
     $env:VICTORY_SUBMIT_DEPTH         = '16'
-    $env:VICTORY_LATE_WAIT            = '2'
+    $env:VICTORY_LATE_WAIT            = '0'
     $env:VICTORY_RELAY                = if ($AsyncReadback) { '1' } else { '0' }
     $env:VICTORY_RELAY_COPY           = '0'
     $env:VICTORY_PIPELINE_WORKERS     = '2'

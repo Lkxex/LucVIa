@@ -108,6 +108,34 @@ pub(crate) fn params() -> [D3D12_ROOT_PARAMETER1; 3] {
 /// dispatches whose count the CPU gave.
 static LAUNCHED: [AtomicU64; 2] = [const { AtomicU64::new(0) }; 2];
 
+/// A tiny zeroed read-only upload buffer bound to `roots[1]` (`t0, space9`)
+/// during `Launch::Direct`, so we never bind the `UNORDERED_ACCESS` budget
+/// buffer (or GPUVA 0) simultaneously as a Root SRV and Root UAV on RDNA2.
+fn dummy_srv() -> Option<u64> {
+    struct Kept(
+        #[expect(dead_code, reason = "keeps the D3D12 upload resource alive for process life")]
+        ID3D12Resource,
+        u64,
+    );
+    // SAFETY: D3D12 resources are free-threaded and kept for process life.
+    unsafe impl Send for Kept {}
+    // SAFETY: as above.
+    unsafe impl Sync for Kept {}
+    static DUMMY: std::sync::OnceLock<Option<Kept>> = std::sync::OnceLock::new();
+    DUMMY
+        .get_or_init(|| {
+            let (buf, ptr) = crate::host::host()?.shared_buffer(256)?;
+            // SAFETY: freshly mapped 256-byte upload buffer.
+            unsafe {
+                std::ptr::write_bytes(ptr, 0, 256);
+                let va = buf.GetGPUVirtualAddress();
+                Some(Kept(buf, va))
+            }
+        })
+        .as_ref()
+        .map(|k| k.1)
+}
+
 /// Records the launch of one mesh draw, the mesh pipeline with its stage
 /// bound and the stage's parameters at `roots`: `record` the record's
 /// address on the card (the card reads it), or the group count the CPU
@@ -117,17 +145,20 @@ pub(crate) fn record(list: &HostList, roots: [u32; 3], what: Launch) -> bool {
         Ok(l6) => l6,
         Err(_) => return false,
     };
-    let budget = list.budget();
+    let Some(budget) = list.budget() else {
+        return false;
+    };
     let (direct, record, budget) = match what {
-        Launch::Record(address) => {
-            let Some(budget) = budget else {
+        Launch::Record(address) => (DIRECT_NONE, address, budget),
+        // The stage reads neither `record` nor `budget`, but RDNA2 still
+        // requires distinct, live, valid GPU virtual addresses in legal states
+        // (`GENERIC_READ` for `t0`, `UNORDERED_ACCESS` for `u0`).
+        Launch::Direct(x) => {
+            let Some(srv) = dummy_srv() else {
                 return false;
             };
-            (DIRECT_NONE, address, budget)
+            (x, srv, budget)
         }
-        // The stage reads neither the record nor the budget; live
-        // addresses all the same where the list has them.
-        Launch::Direct(x) => (x, budget.unwrap_or(0), budget.unwrap_or(0)),
     };
     // SAFETY: an open list with the mesh pipeline and its root signature
     // set; the record and the budget are live buffers the list keeps.
