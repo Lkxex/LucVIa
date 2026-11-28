@@ -1,7 +1,7 @@
 ﻿# LucVIa Launcher — Xbox Series S -> Windows D3D12 (AMD RDNA2 / RX 6600 8GB Tuned)
 #
 # Usage:
-#   .\scripts\play-lucvia.ps1 -Exe "C:\Path\To\game_scarlett_master.exe"
+#   .\scripts\play-lucvia.ps1 -Exe "C:\Path\To\title.exe"
 #
 # Optional flags:
 #   -Preset       FSR1080p (default, 1920x1080), FSR936p (1664x936), FSR720p (1280x720)

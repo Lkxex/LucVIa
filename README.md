@@ -97,10 +97,10 @@ You must supply your own legal copy of the Xbox Series title executable outside 
 .\target\release\victory.exe warm --jobs 2 --used
 
 # Launch with RX 6600 8GB Stable profile (1080p TAAU + RCAS 0.35)
-.\scripts\play-lucvia.ps1 -Exe "C:\Path\To\game_scarlett_master.exe"
+.\scripts\play-lucvia.ps1 -Exe "C:\Path\To\title.exe"
 
 # Optional: 936p internal output or Diagnostics build
-.\scripts\play-lucvia.ps1 -Exe "C:\Path\To\game_scarlett_master.exe" -Preset FSR936p
+.\scripts\play-lucvia.ps1 -Exe "C:\Path\To\title.exe" -Preset FSR936p
 ```
 
 Configuration can also be stored in a local untracked `victory.toml` (see [`victory.example.toml`](victory.example.toml)). Runtime caches are placed in `%LOCALAPPDATA%` outside the repository.
