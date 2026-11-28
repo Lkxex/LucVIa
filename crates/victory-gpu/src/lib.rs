@@ -113,6 +113,10 @@ mod texback;
 
 #[cfg(windows)]
 pub use host::on_failure;
+/// Drops spare D3D12 upload scratch buffers to reclaim Windows committed memory.
+/// Returns the bytes freed; call before retrying a failed `VirtualAlloc(MEM_COMMIT)`.
+#[cfg(windows)]
+pub use host::trim_spare_chunks;
 
 /// Whether `switch` is on now, if it is one of those `VICTORY_AB` turns on and
 /// off while the title runs (`ab`).
