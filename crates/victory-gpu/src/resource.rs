@@ -127,6 +127,9 @@ pub(crate) struct AllocationInfo {
 
 const _: () = assert!(size_of::<HeapProperties>() == 20);
 const _: () = assert!(size_of::<HeapDesc>() == 48);
+// placed_resource_words copies the two field spans on either side of the padding.
+const _: () = assert!(std::mem::offset_of!(ResourceDesc, alignment) == 8);
+const _: () = assert!(std::mem::offset_of!(ResourceDesc, flags) == 48);
 const _: () = assert!(size_of::<ResourceDesc>() == 56);
 
 const BUFFER: u32 = 1;
@@ -1725,6 +1728,26 @@ fn texture_floor_bytes(vram_budget: Option<u64>) -> u64 {
     }
 }
 
+/// Bounds the credit given for free pieces inside 64 MiB texture blocks
+/// (`VICTORY_POOL_CREDIT_MB`, default `128` MiB = 2 blocks) so fragmented
+/// holes cannot push an 8 GiB adapter past its DXGI local budget.
+#[cfg(any(windows, test))]
+fn pool_credit_capped(texture_room: u64, cap: u64) -> u64 {
+    texture_room.min(cap)
+}
+
+#[cfg(windows)]
+fn pool_credit() -> u64 {
+    static CAP: std::sync::OnceLock<u64> = std::sync::OnceLock::new();
+    let cap = *CAP.get_or_init(|| {
+        std::env::var("VICTORY_POOL_CREDIT_MB")
+            .ok()
+            .and_then(|v| v.trim().parse::<u64>().ok())
+            .map_or(128 << 20, |mb| mb << 20)
+    });
+    pool_credit_capped(crate::pool::texture_room(), cap)
+}
+
 /// Whether more host copies of textures the title fills may be made for
 /// shaders that pick textures by index (`draw.rs` `heap_textures`): always
 /// up to [`texture_floor_bytes`] bytes of them, beyond that while the card's
@@ -1760,7 +1783,7 @@ pub(crate) fn room(memory: Option<[u64; 4]>) -> bool {
             if filled < floor && limit.is_none() {
                 return true;
             }
-            let needed = used.saturating_sub(crate::pool::texture_room())
+            let needed = used.saturating_sub(pool_credit())
                 .saturating_add(crate::shadow::card_room_kept())
                 .saturating_add(targets_room_kept());
             needed < budget / 100 * room_percent()
@@ -1777,7 +1800,7 @@ pub(crate) fn room(memory: Option<[u64; 4]>) -> bool {
 pub(crate) fn within_budget(memory: Option<[u64; 4]>) -> bool {
     match memory {
         Some([budget, used, ..]) => {
-            used < budget && used.saturating_sub(crate::pool::texture_room()) < budget / 100 * 96
+            used < budget && used.saturating_sub(pool_credit()) < budget / 100 * 96
         }
         None => true,
     }
@@ -1802,7 +1825,7 @@ pub(crate) fn within_budget(memory: Option<[u64; 4]>) -> bool {
 /// loads and gets it back as the targets are made.
 #[cfg(windows)]
 pub(crate) fn targets_room_kept() -> u64 {
-    use std::sync::atomic::Ordering::Relaxed;
+    use std::sync::atomic::{AtomicU64, Ordering::Relaxed};
     static MOST: std::sync::OnceLock<u64> = std::sync::OnceLock::new();
     let most = *MOST.get_or_init(|| {
         std::env::var("VICTORY_CARD_ROOM_FOR_TARGETS_MB")
@@ -1810,9 +1833,43 @@ pub(crate) fn targets_room_kept() -> u64 {
             .and_then(|v| v.trim().parse::<u64>().ok())
             .map_or(3072 << 20, |mb| mb.min(8192) << 20)
     });
+    static SETTLE: std::sync::OnceLock<u64> = std::sync::OnceLock::new();
+    let settle = *SETTLE.get_or_init(|| {
+        std::env::var("VICTORY_CARD_ROOM_FOR_TARGETS_SETTLE_MS")
+            .ok()
+            .and_then(|v| v.trim().parse::<u64>().ok())
+            .unwrap_or(20_000)
+    });
     // Every host texture's bytes less those of the copies the title fills.
     let targets = HOST_TEXTURES[1].load(Relaxed).saturating_sub(KINDS[1].load(Relaxed));
-    most.saturating_sub(targets)
+    static GREW: [AtomicU64; 2] = [const { AtomicU64::new(0) }; 2];
+    let now = crate::host::now_ms();
+    let (last, since) = (GREW[0].load(Relaxed), GREW[1].load(Relaxed));
+    let (last, since) = targets_seen(last, since, targets, now);
+    GREW[0].store(last, Relaxed);
+    GREW[1].store(since, Relaxed);
+    targets_kept(most, targets, now.saturating_sub(since), settle)
+}
+
+#[cfg(any(windows, test))]
+fn targets_seen(last: u64, since: u64, targets: u64, now: u64) -> (u64, u64) {
+    const STEP: u64 = 64 << 20;
+    if targets >= last.saturating_add(STEP) {
+        (targets, now)
+    } else if targets.saturating_add(STEP) <= last {
+        (targets, since)
+    } else {
+        (last, since)
+    }
+}
+
+#[cfg(any(windows, test))]
+fn targets_kept(most: u64, targets: u64, still_ms: u64, settle: u64) -> u64 {
+    if settle > 0 && targets >= most / 2 && still_ms >= settle {
+        0
+    } else {
+        most.saturating_sub(targets)
+    }
 }
 
 /// [`room`] as it was at most a tenth of a second ago, for a question
@@ -2222,13 +2279,14 @@ pub(crate) fn let_go_idle() {
         .get_or_init(|| !matches!(std::env::var("VICTORY_TEXTURE_KEEP").as_deref(), Ok("0") | Ok("1")));
     let (idle_ms, most) = match memory {
         Some([budget, used, ..]) if keep => {
-            let used = used.saturating_sub(crate::pool::texture_room())
+            let used = used.saturating_sub(pool_credit())
                 + crate::shadow::card_room_kept()
                 + targets_room_kept();
             crate::host::vram_keep(budget, used)
         }
         _ => (crate::host::vram_idle_ms(memory), u64::MAX),
     };
+    let host_idle = crate::residency::host_texture_idle_ms();
     let unmapped = take_unmapped();
     let any_unmapped = unmapped.all || !unmapped.ranges.is_empty();
     let is_unmapped = |r: &Resource| -> bool {
@@ -2276,10 +2334,12 @@ pub(crate) fn let_go_idle() {
         0
     } else if whole || any_unmapped || idle_ms < 60_000 {
         usize::MAX
+    } else if host_idle.is_some() {
+        16384
     } else {
         PART
     };
-    let from = if part == PART { FROM.load(Relaxed) } else { 0 };
+    let from = if part < usize::MAX && part > 0 { FROM.load(Relaxed) } else { 0 };
     let mut looked = 0;
     let began = std::time::Instant::now();
     for at in all.range(from..).take(part).copied().chain(by_age.iter().map(|&(_, at)| at)) {
@@ -2287,15 +2347,26 @@ pub(crate) fn let_go_idle() {
             break;
         }
         looked += 1;
-        if part == PART {
-            FROM.store(if looked == PART { at + 1 } else { 0 }, Relaxed);
+        if part < usize::MAX && part > 0 {
+            FROM.store(if looked == part { at + 1 } else { 0 }, Relaxed);
         }
         // SAFETY: a texture leaves the table before it is freed, under the
         // lock held here (`Drop for Resource`).
         let r = unsafe { &*(at as *const Resource) };
         // (Without its lock first: most were used lately or have none.)
         let used = r.host.used.load(Relaxed);
-        let source_gone = is_unmapped(r);
+        let mut source_gone = is_unmapped(r);
+        if !source_gone
+            && let Some(h_ms) = host_idle
+            && used != 0
+            && r.host.placed.load(Relaxed)
+            && crate::host::long_ago(used, h_ms, IDLE_FRAMES)
+            && footprint(&r.desc).is_some_and(|f| {
+                f.size > 0 && crate::texture::mapped_bytes(r.data().cast_const(), f.size as usize) == 0
+            })
+        {
+            source_gone = true;
+        }
         if used == 0
             || !fills(&r.desc)
             || (!source_gone && !crate::host::long_ago(used, idle_ms, IDLE_FRAMES))
@@ -2618,6 +2689,52 @@ pub(crate) fn made_copy(this: This) -> Option<std::sync::Arc<HostTexture>> {
     hosted(this, false).map(|made| made.0)
 }
 
+/// Host copies of textures the title fills, made while the card has no room
+/// for them, go into the PC's memory, which the card reads over the bus
+/// (`VICTORY_TEXTURES_IN_PC=0`: they wait for room, as before). Guarded by
+/// our WDDM `NON_LOCAL` headroom check so 16 GB RAM hosts never hit OOM.
+#[cfg(windows)]
+pub(crate) fn textures_in_pc() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var("VICTORY_TEXTURES_IN_PC").map_or(true, |v| v.trim() != "0"))
+}
+
+/// Whether a texture may be made in the PC's memory now ([`textures_in_pc`]).
+#[cfg(windows)]
+pub(crate) fn pc_room(memory: Option<[u64; 4]>) -> bool {
+    textures_in_pc()
+        && !crate::residency::pressured()
+        && memory.is_some_and(|[_, _, budget, used]| budget > 0 && used < budget / 4 * 3)
+}
+
+#[cfg(windows)]
+thread_local! {
+    static IN_PC: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+
+/// Textures made in the PC's memory since the start: count, bytes.
+#[cfg(windows)]
+pub(crate) static IN_PC_MADE: [std::sync::atomic::AtomicU64; 2] = [const { std::sync::atomic::AtomicU64::new(0) }; 2];
+
+/// While it lives, host textures made on this thread for title-filled textures
+/// go into PC memory (`D3D12_MEMORY_POOL_L0`) instead of staying black.
+#[cfg(windows)]
+pub(crate) struct InPc(bool);
+
+#[cfg(windows)]
+impl InPc {
+    pub(crate) fn new() -> Self {
+        Self(IN_PC.replace(true))
+    }
+}
+
+#[cfg(windows)]
+impl Drop for InPc {
+    fn drop(&mut self) {
+        IN_PC.set(self.0);
+    }
+}
+
 /// A host texture like the title's: same description, in GPU memory,
 /// without the console's layout and flags.
 #[cfg(windows)]
@@ -2687,14 +2804,27 @@ fn host_texture_as(
         }
         value
     });
-    let heap = D3D12_HEAP_PROPERTIES {
-        Type: D3D12_HEAP_TYPE_DEFAULT,
-        ..Default::default()
+    // In the PC's memory (`InPc`): a texture the title fills that only shaders
+    // read, with no memory given level by level.
+    let pc = IN_PC.get() && !reserved && fills(desc) && clear_value.is_none() && d.flags & PC_FLAGS == 0;
+    let heap = if pc {
+        D3D12_HEAP_PROPERTIES {
+            Type: D3D12_HEAP_TYPE_CUSTOM,
+            CPUPageProperty: D3D12_CPU_PAGE_PROPERTY_NOT_AVAILABLE,
+            MemoryPoolPreference: D3D12_MEMORY_POOL_L0,
+            ..Default::default()
+        }
+    } else {
+        D3D12_HEAP_PROPERTIES {
+            Type: D3D12_HEAP_TYPE_DEFAULT,
+            ..Default::default()
+        }
     };
     // A texture the title fills, whose every subresource is uploaded before
     // anything reads it: cut from a block (what the piece held before shows
     // in no texel).
-    if !reserved
+    if !pc
+        && !reserved
         && fills(desc)
         && d.sample_count <= 1
         && clear_value.is_none()
@@ -2759,8 +2889,29 @@ fn host_texture_as(
         texture = None;
     }
     if let Some(t) = &texture {
+        if pc {
+            use std::sync::atomic::Ordering::Relaxed;
+            // SAFETY: a plain query of the texture's size.
+            let bytes = unsafe { host.device.GetResourceAllocationInfo(0, &[t.GetDesc()]) }.SizeInBytes;
+            let n = IN_PC_MADE[0].fetch_add(1, Relaxed) + 1;
+            IN_PC_MADE[1].fetch_add(bytes, Relaxed);
+            if n == 1 || n.is_multiple_of(1000) {
+                tracing::info!(
+                    so_far = n,
+                    mb = IN_PC_MADE[1].load(Relaxed) >> 20,
+                    "textures made in the PC's memory, the card having no room (VICTORY_TEXTURES_IN_PC=0: they wait)"
+                );
+            }
+        }
         crate::host::name(t, || {
-            format!("texture {}x{} f{} flags {:#x}", d.width, d.height, d.format, d.flags)
+            format!(
+                "texture {}x{} f{} flags {:#x}{}",
+                d.width,
+                d.height,
+                d.format,
+                d.flags,
+                if pc { " (PC memory)" } else { "" }
+            )
         });
     }
     texture
@@ -4794,6 +4945,22 @@ float4 lit() : SV_Target { return 1.0; }
         assert_eq!(texture_floor_bytes(Some(12 * GIB)), 2 * GIB);
         assert_eq!(texture_floor_bytes(Some(24 * GIB)), 2 * GIB);
         assert_eq!(texture_floor_bytes(Some(32 * GIB)), 2 * GIB);
+    }
+
+    #[test]
+    fn room_for_targets_is_given_up_once_they_settle() {
+        const MIB: u64 = 1 << 20;
+        let most = 3072 * MIB;
+        assert_eq!(targets_kept(most, 652 * MIB, 60_000, 20_000), 2420 * MIB);
+        assert_eq!(targets_kept(most, 2083 * MIB, 5_000, 20_000), 989 * MIB);
+        assert_eq!(targets_kept(most, 2432 * MIB, 20_000, 20_000), 0);
+        assert_eq!(targets_kept(most, 2432 * MIB, 600_000, 0), 640 * MIB);
+
+        assert_eq!(targets_seen(2000 * MIB, 1_000, 2050 * MIB, 9_000), (2000 * MIB, 1_000));
+        assert_eq!(targets_seen(2000 * MIB, 1_000, 2064 * MIB, 9_000), (2064 * MIB, 9_000));
+        let (last, since) = targets_seen(2400 * MIB, 1_000, 1000 * MIB, 9_000);
+        assert_eq!((last, since), (1000 * MIB, 1_000));
+        assert_eq!(targets_seen(last, since, 2400 * MIB, 30_000), (2400 * MIB, 30_000));
     }
 
     #[cfg(windows)]

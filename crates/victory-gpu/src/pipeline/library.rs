@@ -50,7 +50,7 @@
 use std::collections::HashSet;
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
-use std::sync::{Mutex, MutexGuard, OnceLock, RwLock};
+use std::sync::{Condvar, LazyLock, Mutex, MutexGuard, OnceLock, RwLock};
 
 use windows::Win32::Graphics::Direct3D12::*;
 use windows::core::{HSTRING, Interface, PCWSTR};
@@ -415,14 +415,29 @@ unsafe impl Send for Library {}
 // SAFETY: as above; the other fields are an atomic and a lock.
 unsafe impl Sync for Library {}
 
-/// Held by a load of the pipeline named `name`: loads of the same name
-/// wait for each other (the host's one exception to the library's thread
-/// safety: such a load may change that pipeline's entry). Names share 64
-/// locks, so two different names seldom wait.
-fn same_name(name: &str) -> MutexGuard<'static, ()> {
-    static LOADING: [Mutex<()>; 64] = [const { Mutex::new(()) }; 64];
-    let at = name.bytes().fold(0usize, |h, b| h.wrapping_mul(31).wrapping_add(usize::from(b)));
-    LOADING[at % LOADING.len()].lock().unwrap_or_else(|e| e.into_inner())
+/// Only names with a load in progress are kept here. Different names
+/// can load independently, even when the driver's calls take seconds.
+static LOADING: LazyLock<Mutex<HashSet<String>>> = LazyLock::new(|| Mutex::new(HashSet::new()));
+static LOAD_FINISHED: Condvar = Condvar::new();
+
+struct PipelineLoad<'a>(&'a str);
+
+impl Drop for PipelineLoad<'_> {
+    fn drop(&mut self) {
+        LOADING.lock().unwrap_or_else(|e| e.into_inner()).remove(self.0);
+        LOAD_FINISHED.notify_all();
+    }
+}
+
+/// Serialise loads of the same name: the host may change that entry as
+/// it is loaded. The registry lock is released before calling the host.
+fn same_name(name: &str) -> PipelineLoad<'_> {
+    let loading = LOADING.lock().unwrap_or_else(|e| e.into_inner());
+    let mut loading = LOAD_FINISHED
+        .wait_while(loading, |loading| loading.contains(name))
+        .unwrap_or_else(|e| e.into_inner());
+    loading.insert(name.to_owned());
+    PipelineLoad(name)
 }
 
 /// With `VICTORY_LIBRARY_LOCK=1`: held by every library call, as before.
@@ -941,5 +956,23 @@ mod tests {
         let final_bytes = std::fs::read(&target).unwrap();
         assert_eq!(final_bytes.len(), 4096);
         assert!(final_bytes.iter().all(|&b| b == final_bytes[0]));
+    }
+
+    #[test]
+    fn same_name_allows_different_names_concurrently_and_serializes_identical() {
+        use std::sync::{Arc, Barrier};
+        let barrier = Arc::new(Barrier::new(2));
+        let b1 = barrier.clone();
+        let t1 = std::thread::spawn(move || {
+            let _g = same_name("pipe_a");
+            b1.wait();
+        });
+        let b2 = barrier.clone();
+        let t2 = std::thread::spawn(move || {
+            let _g = same_name("pipe_b");
+            b2.wait();
+        });
+        t1.join().unwrap();
+        t2.join().unwrap();
     }
 }

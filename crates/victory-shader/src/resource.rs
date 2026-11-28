@@ -357,7 +357,13 @@ pub fn track(
     for (block, (accesses, mut reads, loads)) in offset_at {
         reads.sort_unstable();
         reads.dedup();
-        if let Ok(proof) = t.waterfall(block, &accesses, &reads) {
+        // Where the per-lane form cannot follow the loop, its exact shape
+        // still proves it ([`Tracer::waterfall_shape`]).
+        let proof = t
+            .waterfall(block, &accesses, &reads)
+            .ok()
+            .or_else(|| t.waterfall_shape(block, &accesses, &reads, &loads));
+        if let Some(proof) = proof {
             out.waterfall.compares.extend(proof.compares);
             out.waterfall.reads.extend(proof.reads);
             out.waterfall.loads.extend(loads);
@@ -2111,6 +2117,179 @@ impl<'a> Tracer<'a> {
             return Err(RETRY);
         }
         Ok(out)
+    }
+
+    /// The console compiler's waterfall over a first-lane table offset, by
+    /// its exact shape, where [`Self::waterfall`] cannot follow the lanes.
+    fn waterfall_shape(
+        &self,
+        b: usize,
+        accesses: &[usize],
+        reads: &[Value],
+        loads: &[Site],
+    ) -> Option<Waterfall> {
+        let block = &self.p.blocks[b];
+        let wave64 = self.p.wave64;
+        let halves: &[u8] = if wave64 { &[0, 1] } else { &[0] };
+        if !matches!(block.exit, Exit::Branch { taken, not_taken } if taken == b && not_taken != b)
+            || block.preds.len() != 2
+        {
+            return None;
+        }
+        let back = block.preds.iter().position(|&p| p == b)?;
+        let entry = 1 - back;
+        let (exit, body) = block.insts.split_last()?;
+        if exit.name() != "s_cbranch_execnz" {
+            return None;
+        }
+        let (retry, body) = body.split_last()?;
+        let wrexec = if wave64 {
+            "s_andn2_wrexec_b64"
+        } else {
+            "s_andn2_wrexec_b32"
+        };
+        if retry.name() != wrexec {
+            return None;
+        }
+        let t = retry.writes.iter().find_map(|&(reg, _)| match reg {
+            Reg::S(code) if code != EXEC && code != EXEC + 1 => Some(code),
+            _ => None,
+        })?;
+        let t = t - t % 2 * u8::from(wave64);
+        let phi = |reg: u8| block.phis.iter().find(|p| p.reg == Reg::S(reg));
+        let mut head_exec = Vec::new();
+        for &k in halves {
+            let (pe, pt) = (phi(EXEC + k)?, phi(t + k)?);
+            if pe.args[back] != retry.write(Reg::S(EXEC + k))?
+                || pt.args[back] != retry.write(Reg::S(t + k))?
+                || retry.read(Reg::S(t + k))? != pt.value
+            {
+                return None;
+            }
+            let (tb, ti) = self.defs[pt.args[entry].0 as usize]?;
+            let mov = self.inst((tb, ti));
+            let moves = if wave64 { "s_mov_b64" } else { "s_mov_b32" };
+            if mov.name() != moves || mov.read(Reg::S(EXEC + k))? != pe.args[entry] {
+                return None;
+            }
+            head_exec.push(pe.value);
+        }
+        let exec_is = |inst: &Inst, values: &[Value]| {
+            halves
+                .iter()
+                .zip(values)
+                .all(|(&k, &v)| inst.read(Reg::S(EXEC + k)) == Some(v))
+        };
+        let mut out = Waterfall::default();
+        let mut selected: Option<Vec<Value>> = None;
+        let mut read_from: Vec<(Value, Value)> = Vec::new();
+        for (i, inst) in body.iter().enumerate() {
+            let name = inst.name();
+            let site = (b, i);
+            if name == "s_nop" || name.starts_with("s_waitcnt") {
+                continue;
+            }
+            if name == "v_readfirstlane_b32" {
+                if selected.is_some() || !exec_is(inst, &head_exec) {
+                    return None;
+                }
+                let Fields::Valu(f) = &inst.fields else {
+                    return None;
+                };
+                let Some(&Operand::Vector { reg, .. }) = f.src.first() else {
+                    return None;
+                };
+                let lane = inst.read(Reg::V(reg))?;
+                if self.phis[lane.0 as usize].is_some_and(|(pb, _)| pb == b)
+                    || self.defs[lane.0 as usize].is_some_and(|(db, _)| db == b)
+                {
+                    return None;
+                }
+                let &(_, got) = inst.writes.first()?;
+                read_from.push((got, lane));
+                continue;
+            }
+            if name == "v_cmpx_eq_u32" || name == "v_cmpx_eq_i32" {
+                let Fields::Valu(f) = &inst.fields else {
+                    return None;
+                };
+                if f.abs != 0
+                    || f.neg != 0
+                    || f.opsel != 0
+                    || f.clamp
+                    || f.sdwa.is_some()
+                    || f.dpp.is_some()
+                {
+                    return None;
+                }
+                let before = selected.clone().unwrap_or_else(|| head_exec.clone());
+                if !exec_is(inst, &before) {
+                    return None;
+                }
+                let (Some(a), Some(c)) = (f.src.first(), f.src.get(1)) else {
+                    return None;
+                };
+                let pair = |first: &Operand, own: &Operand| -> Option<Value> {
+                    let (&Operand::Scalar { code, .. }, &Operand::Vector { reg, .. }) =
+                        (first, own)
+                    else {
+                        return None;
+                    };
+                    let x = inst.read(Reg::S(code))?;
+                    let lane = inst.read(Reg::V(reg))?;
+                    read_from
+                        .iter()
+                        .any(|&(got, from)| got == x && from == lane)
+                        .then_some(x)
+                };
+                let x = pair(a, c).or_else(|| pair(c, a))?;
+                let narrowed = halves
+                    .iter()
+                    .map(|&k| inst.write(Reg::S(EXEC + k)))
+                    .collect::<Option<Vec<_>>>()?;
+                selected = Some(narrowed);
+                out.compares.push(site);
+                if !out.reads.contains(&x) {
+                    out.reads.push(x);
+                }
+                continue;
+            }
+            let sel = selected.as_deref()?;
+            if loads.contains(&site) {
+                continue;
+            }
+            let reads_only = name.starts_with("buffer_load")
+                || name.starts_with("image_load")
+                || name.starts_with("image_sample")
+                || name.starts_with("image_gather");
+            if accesses.contains(&i) && reads_only && exec_is(inst, sel) {
+                continue;
+            }
+            return None;
+        }
+        let sel = selected?;
+        if !exec_is(retry, &sel) {
+            return None;
+        }
+        if reads.iter().any(|v| !out.reads.contains(v)) || accesses.iter().any(|&i| i >= body.len())
+        {
+            return None;
+        }
+        for (ob, other) in self.p.blocks.iter().enumerate() {
+            let carried = other
+                .phis
+                .iter()
+                .any(|p| p.args.iter().any(|a| out.reads.contains(a)));
+            let read_there = ob != b
+                && other
+                    .insts
+                    .iter()
+                    .any(|inst| inst.reads.iter().any(|(_, v)| out.reads.contains(v)));
+            if carried || read_there {
+                return None;
+            }
+        }
+        Some(out)
     }
 
     /// Consecutive dwords of one scalar load.

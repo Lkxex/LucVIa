@@ -154,6 +154,39 @@ pub(crate) fn translation() -> [u8; 32] {
     build()
 }
 
+/// What identifies a translation beside its container, scoping
+/// `VICTORY_EARLY_DEPTH=1` strictly to containers that have a console pixel
+/// program asking for `DEPTH_BEFORE_SHADER` so warm cache entries for all
+/// other compute/vertex/mesh/pixel shaders stay intact.
+fn build_for(container: &[u8]) -> [u8; 32] {
+    let mut base = build();
+    if victory_shader::emit::container_uses_early_depth(container) {
+        static LOGGED: OnceLock<()> = OnceLock::new();
+        LOGGED.get_or_init(|| {
+            tracing::info!(
+                "VICTORY_EARLY_DEPTH=1: pixel programs whose console code tests depth before them get the host's early depth-stencil test"
+            );
+        });
+        let mut h = blake3::Hasher::new();
+        h.update(&base);
+        h.update(b"VICTORY_EARLY_DEPTH=1\0");
+        base = *h.finalize().as_bytes();
+    }
+    if victory_shader::emit::container_uses_mesh_launch(container) {
+        static LOGGED_MESH: OnceLock<()> = OnceLock::new();
+        LOGGED_MESH.get_or_init(|| {
+            tracing::info!(
+                "VICTORY_MESH_LAUNCH=1: mesh shaders declare 4-byte amplification payload (non-mesh shader cache preserved)"
+            );
+        });
+        let mut h = blake3::Hasher::new();
+        h.update(&base);
+        h.update(b"VICTORY_MESH_LAUNCH=1\0");
+        base = *h.finalize().as_bytes();
+    }
+    base
+}
+
 /// Puts the translation of `container` into the cache before any title asks
 /// for it (`victory shaders`): whether it was there already, or why it does
 /// not translate. The host is opened first, as a run does: what the card
@@ -163,7 +196,7 @@ pub fn precompile(container: &[u8]) -> Result<bool, String> {
     let misses = MISSES.load(Ordering::Relaxed);
     let translate = |c: &[u8]| victory_shader::emit::translate(c).map_err(|e| e.to_string());
     match CACHE.get() {
-        Some(cache) => cached(cache, &build(), container, translate, true)?,
+        Some(cache) => cached(cache, &build_for(container), container, translate, true)?,
         None => translate(container)?,
     };
     // (Counts other threads' misses too: the caller only adds them up.)
@@ -175,7 +208,7 @@ pub fn precompile(container: &[u8]) -> Result<bool, String> {
 pub(crate) fn host_shader(container: &[u8]) -> Result<HostShader, String> {
     let translate = |c: &[u8]| victory_shader::emit::translate(c).map_err(|e| e.to_string());
     match CACHE.get() {
-        Some(cache) => cached(cache, &build(), container, translate, refresh_in_runs()),
+        Some(cache) => cached(cache, &build_for(container), container, translate, refresh_in_runs()),
         None => translate(container),
     }
 }

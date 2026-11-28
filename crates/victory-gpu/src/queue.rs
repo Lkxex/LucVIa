@@ -970,6 +970,15 @@ extern "system" fn present(
         if frame >= 256 {
             let (hits, misses) = crate::shader_cache::counts();
             tracing::info!(hits, misses, "shaders from the cache and translated so far");
+            let [given, off, exports] = victory_shader::emit::early_depth_counts();
+            if given + off + exports > 0 {
+                tracing::info!(
+                    given,
+                    off,
+                    exports,
+                    "pixel programs translated so far whose console code tests depth before them: given early test (VICTORY_EARLY_DEPTH=1), left late (switch off), left late (writes depth/stencil)"
+                );
+            }
         }
     }
     #[cfg(all(windows, feature = "diagnostics"))]

@@ -68,6 +68,15 @@ pub(crate) fn room(memory: Option<[u64; 4]>) {
     }
 }
 
+/// Immediately reclaims rested staging pieces and releases all empty 64 MiB
+/// staging upload blocks (`limit = 0`) when Non-Local Shared GPU memory runs low.
+pub(crate) fn reclaim_staging_now() {
+    let tick = now();
+    if let Ok(mut pool) = STAGING.try_lock() {
+        pool.reclaim(tick, 0, true);
+    }
+}
+
 fn spares(memory: Option<[u64; 4]>, keep: bool) -> usize {
     match memory {
         Some([budget, used, ..]) if keep && u128::from(used) * 100 < u128::from(budget) * 85 => SPARE_KEPT,
@@ -172,6 +181,21 @@ impl Ranges {
     fn whole(&self, size: u64) -> bool {
         self.0.get(&0) == Some(&size)
     }
+
+    fn free_bytes(&self) -> u64 {
+        self.0.values().sum()
+    }
+
+    fn fits(&self, len: u64, align: u64) -> bool {
+        self.0.iter().any(|(&start, &size)| start.next_multiple_of(align) + len <= start + size)
+    }
+}
+
+/// Whether a pooled texture is placed into the fullest ripe block that has
+/// room (`VICTORY_POOL_FULLEST=0` restores first-fit).
+fn fullest() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var_os("VICTORY_POOL_FULLEST").is_none_or(|v| v != "0"))
 }
 
 /// A part of a block.
@@ -235,14 +259,29 @@ impl<B: Clone> Pool<B> {
             return None;
         }
         self.rested(now);
-        let mut found = None;
-        for (i, block) in self.blocks.iter_mut().enumerate() {
-            if let Some(block) = block
-                && ripe.is(block)
-                && let Some(start) = block.free.take(len, align)
-            {
-                found = Some((i, start));
-                break;
+        let mut found = if fullest() {
+            let best = self
+                .blocks
+                .iter()
+                .enumerate()
+                .filter_map(|(i, b)| {
+                    let b = b.as_ref()?;
+                    (ripe.is(b) && b.free.fits(len, align)).then_some((b.free.free_bytes(), i))
+                })
+                .min();
+            best.and_then(|(_, i)| Some((i, self.blocks[i].as_mut()?.free.take(len, align)?)))
+        } else {
+            None
+        };
+        if found.is_none() {
+            for (i, block) in self.blocks.iter_mut().enumerate() {
+                if let Some(block) = block
+                    && ripe.is(block)
+                    && let Some(start) = block.free.take(len, align)
+                {
+                    found = Some((i, start));
+                    break;
+                }
             }
         }
         if found.is_none() && ripe.ahead > 0 {
@@ -956,5 +995,28 @@ mod tests {
             // SAFETY: plain query.
             assert!(host.device.GetDeviceRemovedReason().is_ok());
         }
+    }
+
+    #[test]
+    fn fullest_block_first_packs_into_populated_block() {
+        let mut pool: Pool<u32> = Pool::new(4);
+        let mut next = 0u32;
+        let mut make = || {
+            next += 1;
+            Some(next)
+        };
+        // Fill m1 with 20 MiB + 25 MiB (19 MiB free), then m2 with 20 + 24 MiB (20 MiB free).
+        let (p1, m1, _) = pool.take(20 << 20, 65536, 0, &mut make).unwrap();
+        let (_p2, m1b, _) = pool.take(25 << 20, 65536, 0, &mut make).unwrap();
+        assert_eq!(m1, m1b);
+        let (_p3, m2, _) = pool.take(20 << 20, 65536, 0, &mut make).unwrap();
+        let (_p4, m2b, _) = pool.take(24 << 20, 65536, 0, &mut make).unwrap();
+        assert_ne!(m1, m2);
+        assert_eq!(m2, m2b);
+        // Free p1 so m1 (39 MiB free) is emptier than m2 (20 MiB free); fullest must pick m2.
+        pool.give(p1, 0);
+        pool.rested(u64::MAX);
+        let (_, chosen, _) = pool.take(1 << 20, 65536, u64::MAX, &mut make).unwrap();
+        assert_eq!(chosen, m2);
     }
 }

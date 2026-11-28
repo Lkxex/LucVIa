@@ -24,6 +24,7 @@ pub(crate) fn on() -> bool {
 const GIB: u64 = 1 << 30;
 static PRESSURED: AtomicBool = AtomicBool::new(false);
 static HEADROOM: AtomicU64 = AtomicU64::new(u64::MAX);
+static NON_LOCAL_FREE: AtomicU64 = AtomicU64::new(u64::MAX);
 
 fn memory_status() -> Option<MEMORYSTATUSEX> {
     // SAFETY: the API initializes the fields of a correctly sized structure.
@@ -115,12 +116,16 @@ pub(crate) fn limited_host_ram() -> bool {
     })
 }
 
-fn next_pressure(was: bool, physical: u64, commit: u64) -> bool {
+fn next_pressure_with_non_local(was: bool, physical: u64, commit: u64, non_local_free: u64) -> bool {
     if was {
-        physical < 5 * GIB || commit < 6 * GIB
+        physical < 5 * GIB || commit < 6 * GIB || non_local_free < 2304 * MIB
     } else {
-        physical <= 3 * GIB || commit <= 4 * GIB
+        physical <= 3 * GIB || commit <= 4 * GIB || non_local_free <= 1536 * MIB
     }
+}
+
+fn next_pressure(was: bool, physical: u64, commit: u64) -> bool {
+    next_pressure_with_non_local(was, physical, commit, u64::MAX)
 }
 
 /// Called by the once-per-second submission sweep. A failed sample keeps the last good state.
@@ -130,9 +135,18 @@ pub(crate) fn refresh() {
     }
     let Some(status) = memory_status() else { return };
     let (physical, commit) = (status.ullAvailPhys, status.ullAvailPageFile);
-    HEADROOM.store(physical.min(commit), Ordering::Relaxed);
+    let non_local_free = crate::host::host()
+        .and_then(|h| h.video_memory())
+        .map_or(u64::MAX, |[_, _, sb, su]| sb.saturating_sub(su));
+    NON_LOCAL_FREE.store(non_local_free, Ordering::Relaxed);
+    HEADROOM.store(physical.min(commit).min(non_local_free), Ordering::Relaxed);
     let was = pressured();
-    let pressure = next_pressure(was, physical, commit);
+    let pressure = next_pressure_with_non_local(was, physical, commit, non_local_free);
+    let non_local_free_mib = if non_local_free == u64::MAX {
+        u64::MAX
+    } else {
+        non_local_free >> 20
+    };
     if pressure != was {
         PRESSURED.store(pressure, Ordering::Relaxed);
         if pressure {
@@ -141,6 +155,7 @@ pub(crate) fn refresh() {
                 frame = crate::frame::current(),
                 physical_free_mib = physical >> 20,
                 available_commit_mib = commit >> 20,
+                non_local_free_mib,
                 buffer_mirror_span_mib = crate::shadow::live_span_bytes() >> 20,
                 texture_staging_mib = crate::texture::live_staging_bytes() >> 20,
                 spare_scratch_mib = crate::host::ALIVE[4].load(Ordering::Relaxed) >> 20,
@@ -148,7 +163,12 @@ pub(crate) fn refresh() {
                 "host memory pressure: limiting texture prefetch and idle upload storage"
             );
         } else {
-            tracing::info!(physical_free_mib = physical >> 20, available_commit_mib = commit >> 20, "host memory pressure cleared");
+            tracing::info!(
+                physical_free_mib = physical >> 20,
+                available_commit_mib = commit >> 20,
+                non_local_free_mib,
+                "host memory pressure cleared"
+            );
         }
     }
 }
@@ -162,14 +182,34 @@ pub(crate) fn pressured() -> bool {
     PRESSURED.load(Ordering::Relaxed)
 }
 
-/// True when OS commit headroom is critically low (< 1.5 GiB) or an allocation
-/// just failed with `E_OUTOFMEMORY`, requiring emergency throttling.
+/// True when OS commit headroom is critically low (< 1.5 GiB), Non-Local Shared
+/// GPU memory has < 768 MiB left, or an allocation just failed with `E_OUTOFMEMORY`,
+/// requiring emergency throttling.
 pub(crate) fn critical_commit() -> bool {
     if !on() {
         return false;
     }
     let now = crate::host::coarse_ms();
-    now < RETRY_UPLOAD_AT.load(Ordering::Relaxed) || sample_commit(now) < 1536 * MIB
+    now < RETRY_UPLOAD_AT.load(Ordering::Relaxed)
+        || sample_commit(now) < 1536 * MIB
+        || NON_LOCAL_FREE.load(Ordering::Relaxed) < 768 * MIB
+}
+
+/// Host-pressure idle threshold (in ms) for retiring **unmapped** placed texture
+/// copies early (`1_000 ms` under critical pressure, `5_000 ms` under normal
+/// pressure; `VICTORY_HOST_TEXTURE_SWEEP=0` disables).
+pub(crate) fn host_texture_idle_ms() -> Option<u64> {
+    static ON: OnceLock<bool> = OnceLock::new();
+    if !*ON.get_or_init(|| std::env::var_os("VICTORY_HOST_TEXTURE_SWEEP").is_none_or(|v| v != "0")) {
+        return None;
+    }
+    if critical_commit() {
+        Some(1_000)
+    } else if pressured() {
+        Some(5_000)
+    } else {
+        None
+    }
 }
 
 /// A soft per-frame admission limit. A single texture can cross it. The
@@ -223,5 +263,14 @@ mod tests {
         assert_eq!(prefetch_limit(512 << 20, true, false, false, 0), 64 << 20);
         assert_eq!(prefetch_limit(512 << 20, true, true, false, 0), 16 << 20);
         assert_eq!(prefetch_limit(192 << 20, false, false, false, 0), 192 << 20);
+    }
+
+    #[test]
+    fn non_local_shared_gpu_headroom_triggers_and_clears_pressure() {
+        assert!(next_pressure_with_non_local(false, 12 * GIB, 16 * GIB, 1536 * MIB));
+        assert!(!next_pressure_with_non_local(false, 12 * GIB, 16 * GIB, 1536 * MIB + 1));
+        assert!(next_pressure_with_non_local(true, 12 * GIB, 16 * GIB, 2000 * MIB));
+        assert!(next_pressure_with_non_local(true, 12 * GIB, 16 * GIB, 2304 * MIB - 1));
+        assert!(!next_pressure_with_non_local(true, 12 * GIB, 16 * GIB, 2304 * MIB));
     }
 }

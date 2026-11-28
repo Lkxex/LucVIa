@@ -107,6 +107,28 @@ struct Last {
     /// first checks, and after the hash found a change the guard had not
     /// seen ([`hot_textures`]). 0: not checked under the guard yet.
     hot_until: u64,
+    /// The frame the hash last found the memory changed ([`by_turns`]).
+    changed: u64,
+}
+
+impl Last {
+    /// The memory's hash is another: `hash`.
+    fn found(&mut self, hash: Digest) {
+        self.hash = Some(hash);
+        self.changed = crate::frame::current();
+    }
+}
+
+/// Whether a texture whose memory the hash found unchanged for [`HOT_FRAMES`]
+/// frames is hashed every fourth frame only, taking turns by address
+/// (`VICTORY_TEXTURE_TURNS=1`; off by default).
+fn by_turns() -> bool {
+    #[cfg(feature = "diagnostics")]
+    if let Some(on) = crate::ab::pick("VICTORY_TEXTURE_TURNS") {
+        return on;
+    }
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var_os("VICTORY_TEXTURE_TURNS").is_some_and(|v| v == "1"))
 }
 
 /// Frames a guarded texture is hashed at every check from its first check,
@@ -513,8 +535,18 @@ pub(crate) fn let_go() -> [u64; 2] {
 /// texture makes a staging buffer anew, detiles and uploads once more.
 /// Called before a submission starts, by the thread that submits.
 pub(crate) fn let_go_idle() {
+    let_go_idle_inner(false);
+}
+
+/// Urgent reclaim called when Non-Local Shared GPU memory is exhausted: drops
+/// unreferenced idle staging buffers quickly while keeping live-list refs intact.
+pub(crate) fn let_go_idle_urgent() {
+    let_go_idle_inner(true);
+}
+
+fn let_go_idle_inner(urgent: bool) {
     use std::sync::atomic::Ordering::Relaxed;
-    const IDLE_FRAMES: u64 = 4;
+    let idle_frames = if urgent { 2 } else { 4 };
     let mut map = STAGING.lock().unwrap_or_else(|e| e.into_inner());
     let Some(map) = map.as_mut() else {
         return;
@@ -522,14 +554,18 @@ pub(crate) fn let_go_idle() {
     if map.is_empty() {
         return;
     }
-    let idle_ms = crate::host::ram_idle_ms(crate::host::available_physical_ram());
+    let idle_ms = if urgent {
+        250
+    } else {
+        crate::host::ram_idle_ms(crate::host::available_physical_ram())
+    };
     // A list that recorded an upload or a check holds the staging until it
     // is reset: one only the table holds is named by no list, recorded or
     // running.
     let (mut went, mut bytes) = (0u64, 0u64);
     map.retain(|_, s| {
         let keep = Arc::strong_count(s) > 1
-            || !crate::host::long_ago(s.used.load(Relaxed), idle_ms, IDLE_FRAMES);
+            || !crate::host::long_ago(s.used.load(Relaxed), idle_ms, idle_frames);
         if !keep {
             LET_GO[0].fetch_add(1, Relaxed);
             LET_GO[1].fetch_add(s.bytes, Relaxed);
@@ -727,6 +763,25 @@ pub(crate) fn digest(bytes: &[u8]) -> Digest {
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) struct Digest(pub(crate) u128);
 
+/// Whether `list` has staged [`upload_from`]'s upload of `resource`
+/// from level `first`, or a larger range that covers it.
+pub(crate) fn upload_listed(list: &HostList, resource: This, first: u32) -> bool {
+    let first = if crate::resource::held_only() { first } else { 0 };
+    list.used(upload_key(resource, first))
+}
+
+/// The key [`upload_from`] asks `HostList::first_use` with.
+fn upload_key(resource: This, first: u32) -> usize {
+    1 << 63 | (resource as usize) << 4 | first as usize & 15
+}
+
+thread_local! {
+    /// Set by [`upload_from`] when it found or made the texture's staging
+    /// buffer (its upload is recorded or checked at submission): for a
+    /// caller that must know the upload happened.
+    pub(crate) static UPLOAD_STAGED: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+
 /// [`upload`] of the levels from `first` on, the ones a view shows: of a
 /// texture the title placed there may be no memory of the larger ones, and
 /// what lies there is another texture's. (After victory-amd 4436f8f1.)
@@ -744,10 +799,14 @@ pub(crate) fn upload_from(list: &HostList, resource: This, first: u32) {
     }
     // Once a list for each first level; not again for one that the list's
     // upload of larger ones held too.
-    if !list.first_use(1 << 63 | (resource as usize) << 4 | first as usize & 15) {
+    let key = upload_key(resource, first);
+    if list.used(key) {
+        UPLOAD_STAGED.set(true);
         return;
     }
-    if !list.first_use(resource as usize) && staged_from(resource) <= first {
+    if list.used(resource as usize) && staged_from(resource) <= first {
+        list.first_use(key);
+        UPLOAD_STAGED.set(true);
         return;
     }
     let Some(copy) = crate::resource::host_copy(resource) else {
@@ -758,6 +817,10 @@ pub(crate) fn upload_from(list: &HostList, resource: This, first: u32) {
     let Some(staging) = staging(resource, &copy, first) else {
         return;
     };
+    // A refusal must leave the mip eligible for a retry on this list.
+    list.first_use(key);
+    list.first_use(resource as usize);
+    UPLOAD_STAGED.set(true);
     use std::sync::atomic::Ordering::Relaxed;
     let picking = PICKING.get();
     if picking.is_none() {
@@ -1302,6 +1365,16 @@ impl Staging {
             }
             blind = unwritten;
         }
+        // At rest and not its turn ([`by_turns`]).
+        if !alone && last.hash.is_some() && by_turns() {
+            const EVERY: u64 = 4;
+            let frame = crate::frame::current();
+            if frame >= last.changed + HOT_FRAMES
+                && !frame.wrapping_add((start >> 16) as u64).is_multiple_of(EVERY)
+            {
+                return 0;
+            }
+        }
         // A change the guard did not see: hashed at every check for a while.
         let found_blind = |last: &mut Last| {
             if blind && hot_textures() {
@@ -1348,7 +1421,7 @@ impl Staging {
                 if last.hash == Some(hash) {
                     return false;
                 }
-                last.hash = Some(hash);
+                last.found(hash);
                 if read.iter().all(|&b| b == 0) {
                     return false;
                 }
@@ -1372,7 +1445,7 @@ impl Staging {
                 if last.hash == Some(hash) {
                     return size;
                 }
-                last.hash = Some(hash);
+                last.found(hash);
                 found_blind(last);
                 self.detile(tiled);
                 self.keep_whole(tiled);
@@ -1390,7 +1463,7 @@ impl Staging {
         if last.hash == Some(hash) {
             return size;
         }
-        last.hash = Some(hash);
+        last.found(hash);
         found_blind(last);
         self.detile(tiled);
         self.keep_whole(tiled);
@@ -1414,7 +1487,7 @@ impl Staging {
             }
             let hash = digest(read);
             if last.hash != Some(hash) {
-                last.hash = Some(hash);
+                last.found(hash);
                 self.detile(read);
                 self.keep_whole(read);
             }
@@ -1455,7 +1528,7 @@ impl Staging {
                 crate::watch::change_over();
             }
             if got != 0 {
-                last.hash = Some(digest(read));
+                last.found(digest(read));
                 self.detile(read);
             }
             got

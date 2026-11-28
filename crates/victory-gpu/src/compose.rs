@@ -14,10 +14,11 @@ use windows::core::{PCSTR, s};
 use crate::host::Host;
 
 const SOURCE: &str = r#"
-#define RS "DescriptorTable(SRV(t0, numDescriptors=2), visibility=SHADER_VISIBILITY_PIXEL), StaticSampler(s0, filter=FILTER_MIN_MAG_MIP_LINEAR, addressU=TEXTURE_ADDRESS_CLAMP, addressV=TEXTURE_ADDRESS_CLAMP)"
+#define RS "DescriptorTable(SRV(t0, numDescriptors=2), visibility=SHADER_VISIBILITY_PIXEL), RootConstants(num32BitConstants=1, b0, visibility=SHADER_VISIBILITY_PIXEL), StaticSampler(s0, filter=FILTER_MIN_MAG_MIP_LINEAR, addressU=TEXTURE_ADDRESS_CLAMP, addressV=TEXTURE_ADDRESS_CLAMP)"
 Texture2D<float4> scene : register(t0);
 Texture2D<float4> over : register(t1);
 SamplerState smooth_ : register(s0);
+cbuffer Params : register(b0) { float sharpen; };
 struct V { float4 at : SV_Position; float2 uv : TEXCOORD0; };
 [RootSignature(RS)]
 V vs(uint id : SV_VertexID) {
@@ -29,10 +30,39 @@ V vs(uint id : SV_VertexID) {
 [RootSignature(RS)]
 float4 ps(V v) : SV_Target {
     float4 s = scene.SampleLevel(smooth_, v.uv, 0);
+    if (sharpen > 0.001) {
+        uint w, h;
+        scene.GetDimensions(w, h);
+        float2 dx = float2(1.0 / max((float)w, 1.0), 0.0);
+        float2 dy = float2(0.0, 1.0 / max((float)h, 1.0));
+        float3 e = saturate(s.rgb);
+        float3 b = saturate(scene.SampleLevel(smooth_, v.uv - dy, 0).rgb);
+        float3 d = saturate(scene.SampleLevel(smooth_, v.uv - dx, 0).rgb);
+        float3 f = saturate(scene.SampleLevel(smooth_, v.uv + dx, 0).rgb);
+        float3 h0 = saturate(scene.SampleLevel(smooth_, v.uv + dy, 0).rgb);
+        float3 mn = min(e, min(min(b, d), min(f, h0)));
+        float3 mx = max(e, max(max(b, d), max(f, h0)));
+        float3 peak = saturate(min(mn / max(mx, 1e-5), (1.0 - mx) / max(1.0 - mn, 1e-5)));
+        float lobe = -0.1875 * saturate(sharpen) * min(peak.r, min(peak.g, peak.b));
+        s.rgb = saturate((lobe * (b + d + f + h0) + e) / (4.0 * lobe + 1.0));
+    }
     float4 o = over.SampleLevel(smooth_, v.uv, 0);
     return float4(saturate(o.rgb + s.rgb * (1 - saturate(o.a))), 1);
 }
 "#;
+
+/// Scene-only 5-tap RCAS sharpening strength (`VICTORY_SHARPEN=0..1`, default `0.0`).
+/// Leaves the UI plane (`over`) untouched and clamps strictly inside local min/max.
+pub(crate) fn sharpen_amount() -> f32 {
+    static AMOUNT: std::sync::OnceLock<f32> = std::sync::OnceLock::new();
+    *AMOUNT.get_or_init(|| {
+        std::env::var("VICTORY_SHARPEN")
+            .ok()
+            .and_then(|v| v.trim().parse::<f32>().ok())
+            .filter(|v| v.is_finite())
+            .map_or(0.0, |v| v.clamp(0.0, 1.0))
+    })
+}
 
 /// Whether a second presented plane is composed over the first
 /// (`VICTORY_PLANES`; on by default, `0` turns it off). It acts only when
@@ -88,6 +118,24 @@ impl Composer {
                 std::slice::from_raw_parts(b.GetBufferPointer().cast::<u8>(), b.GetBufferSize())
             };
             let device = &host.device;
+            crate::pipeline::sampler_order::before(
+                device,
+                &[D3D12_STATIC_SAMPLER_DESC {
+                    Filter: D3D12_FILTER_MIN_MAG_MIP_LINEAR,
+                    AddressU: D3D12_TEXTURE_ADDRESS_MODE_CLAMP,
+                    AddressV: D3D12_TEXTURE_ADDRESS_MODE_CLAMP,
+                    AddressW: D3D12_TEXTURE_ADDRESS_MODE_WRAP,
+                    MipLODBias: 0.0,
+                    MaxAnisotropy: 16,
+                    ComparisonFunc: D3D12_COMPARISON_FUNC_LESS_EQUAL,
+                    BorderColor: D3D12_STATIC_BORDER_COLOR_OPAQUE_WHITE,
+                    MinLOD: 0.0,
+                    MaxLOD: f32::MAX,
+                    ShaderRegister: 0,
+                    RegisterSpace: 0,
+                    ShaderVisibility: D3D12_SHADER_VISIBILITY_ALL,
+                }],
+            );
             let root: ID3D12RootSignature = device.CreateRootSignature(0, bytes(&vs))?;
             let code = |b: &ID3DBlob| D3D12_SHADER_BYTECODE {
                 pShaderBytecode: b.GetBufferPointer(),
@@ -181,6 +229,7 @@ impl Composer {
             list.SetGraphicsRootSignature(&self.root);
             list.SetPipelineState(&self.pso);
             list.SetGraphicsRootDescriptorTable(0, gpu);
+            list.SetGraphicsRoot32BitConstant(1, sharpen_amount().to_bits(), 0);
             list.IASetPrimitiveTopology(
                 windows::Win32::Graphics::Direct3D::D3D_PRIMITIVE_TOPOLOGY_TRIANGLELIST,
             );

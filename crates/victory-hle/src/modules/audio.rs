@@ -697,6 +697,19 @@ fn dump_input(index: u32, context: Context) {
 
 /// Starts the decoding thread on the first enabled voice, and has it fill
 /// rings now: a voice just enabled or read from.
+#[cfg(windows)]
+fn decoder_thread_priority() {
+    use windows_sys::Win32::System::Threading::{GetCurrentThread, SetThreadPriority, THREAD_PRIORITY_TIME_CRITICAL};
+    // SAFETY: this thread's own priority, right after it starts.
+    let set = unsafe { SetThreadPriority(GetCurrentThread(), THREAD_PRIORITY_TIME_CRITICAL) } != 0;
+    if !set {
+        tracing::warn!(error = %std::io::Error::last_os_error(), "the XMA decoder could not raise its priority; audio may crackle when frames stall");
+    }
+}
+
+#[cfg(not(windows))]
+fn decoder_thread_priority() {}
+
 fn wake_decoder() {
     static DECODER: OnceLock<std::thread::Thread> = OnceLock::new();
     DECODER
@@ -704,6 +717,7 @@ fn wake_decoder() {
             std::thread::Builder::new()
                 .name("victory XMA decoder".into())
                 .spawn(|| {
+                    decoder_thread_priority();
                     loop {
                         xma().pump();
                         // A 256-byte output block lasts 2.7 ms at 48 kHz mono.
