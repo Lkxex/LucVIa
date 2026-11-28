@@ -2,7 +2,7 @@
 //! `port_descriptors`): the title's own code that copies descriptor records
 //! into its shader-visible heap as bytes tells the layer which slots it wrote.
 //!
-//! What the title does (game_scarlett_master.exe): each draw's and each
+//! What the title does (title executable): each draw's and each
 //! dispatch's descriptor tables are allocated from its frame allocator
 //! (image +0x4d9f400; the allocator's memory is the placed shader-visible
 //! view heap) and filled by two functions, +0x4d9efd0 (graphics) and
@@ -38,8 +38,8 @@ pub struct Site {
     pub bytes: &'static [u8],
 }
 
-/// The six record stores of the table fillers (game_scarlett_master.exe
-/// 1.0.2.1, image offsets).
+/// The six record stores of the table fillers (title executable 1.0.2.1,
+/// image offsets).
 pub const SITES: [Site; 6] = [
     // +0x4d9efd0, loop 1: [rcx+rsi]
     Site { window: 0x4d9f04f, store: 10, len: 5, bytes: &[0x81, 0xe1, 0xe0, 0x7f, 0x00, 0x00, 0xc5, 0xfc, 0x10, 0x00, 0xc5, 0xfc, 0x11, 0x04, 0x31, 0x0f, 0xb6, 0x47, 0x0b, 0x39, 0xc5] },
