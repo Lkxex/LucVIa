@@ -4545,7 +4545,7 @@ impl State {
             self.window = None;
             args.refresh(list, arguments, len);
             list.buffer_read(&args.buffer);
-            if self.launch_uav_dirty || ordered {
+            if self.launch_uav_dirty {
                 self.launch_uav_dirty = false;
                 let uav = D3D12_RESOURCE_BARRIER {
                     Type: D3D12_RESOURCE_BARRIER_TYPE_UAV,
