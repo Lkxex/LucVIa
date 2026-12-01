@@ -641,6 +641,15 @@ fn state() -> std::sync::MutexGuard<'static, Option<State>> {
 
 /// The title's reset (a camera cut), taken by the next generation.
 static RESET: AtomicBool = AtomicBool::new(false);
+/// Set when a prepare pass saw a long stall or explicit camera reset so the
+/// next present skips synthesizing an interpolated frame across the cut.
+static STALL_RESET: AtomicBool = AtomicBool::new(false);
+
+/// Whether a prepare pass represents a camera cut or long stall (> 160 ms)
+/// where generating an interpolated frame would produce severe ghosting.
+fn is_stall_frame(frame_time_ms: f32, reset: bool) -> bool {
+    reset || !frame_time_ms.is_finite() || frame_time_ms > 160.0
+}
 /// The title frame (present number) of the last prepare, and prepares since
 /// the last present.
 static PREPARED_FOR: AtomicU64 = AtomicU64::new(0);
@@ -848,8 +857,9 @@ pub fn prepare(list: &crate::external::Recording<'_>, inputs: &PrepareInputs) ->
         );
         return false;
     }
-    if inputs.reset {
+    if is_stall_frame(inputs.frame_time_ms, inputs.reset) {
         RESET.store(true, Relaxed);
+        STALL_RESET.store(true, Relaxed);
     }
     PREPARE_ID.store(frame, Relaxed);
     list.prepared(frame);
@@ -1355,14 +1365,19 @@ impl Swap {
             }
         }
         let prepares = PREPARES.swap(0, Relaxed);
+        let stalled = STALL_RESET.swap(false, Relaxed);
         let switched_on = crate::live::FRAMEGEN.get();
-        let on = generates(
-            switched_on,
-            state.current.is_some(),
-            if prepares > 0 { frame } else { u64::MAX },
-            prepares,
-            frame,
-        );
+        let on = !stalled
+            && generates(
+                switched_on,
+                state.current.is_some(),
+                if prepares > 0 { frame } else { u64::MAX },
+                prepares,
+                frame,
+            );
+        if stalled {
+            RESET.store(true, Relaxed);
+        }
         // The number of the pass that was submitted for this present.
         let id = PREPARED_FOR.load(Relaxed);
         if on && !state.was_on {
@@ -1461,14 +1476,77 @@ impl Swap {
         if CAPTURES.swap(0, Relaxed) == 0 || !hudless_on() {
             return Resource::EMPTY;
         }
-        let Some(ffx_format) = surface_format(format) else {
-            return Resource::EMPTY;
-        };
         let title = HUDLESS.lock().unwrap_or_else(|e| e.into_inner()).clone();
         // (Without a place in the buffer the picture is the buffer.)
         let Some((title, size, _)) =
             title.filter(|(_, size, _)| *size == picture && (at.is_some() || picture == buffer))
         else {
+            return Resource::EMPTY;
+        };
+        let res = self.copy_hudless_source(
+            host,
+            list,
+            &title,
+            D3D12_RESOURCE_STATE_COMMON,
+            at,
+            buffer,
+            format,
+        );
+        if !res.resource.is_null() {
+            once!(info, picture = ?size, buffer = ?buffer, "FidelityFX frame generation: the HUD-less picture (taken before the title's UI composite) goes with the generated frames; the title's UI is kept out of interpolation");
+        }
+        res
+    }
+
+    /// HUD-less picture directly from the base hardware plane (`VICTORY_PLANES=1`),
+    /// where the title delivers the 3D scene (`plane`) and HUD overlay separately
+    /// instead of running an in-game UI composite draw.
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn hudless_from_plane(
+        &mut self,
+        host: &crate::host::Host,
+        list: &crate::host::HostList,
+        plane: &ID3D12Resource,
+        plane_state: D3D12_RESOURCE_STATES,
+        picture: (u32, u32),
+        at: Option<(u32, u32)>,
+        buffer: (u32, u32),
+        format: DXGI_FORMAT,
+    ) -> Resource {
+        if !hudless_on() || (at.is_none() && picture != buffer) {
+            return Resource::EMPTY;
+        }
+        // SAFETY: plain query of a live texture.
+        let desc = unsafe { plane.GetDesc() };
+        let plain = desc.Dimension == D3D12_RESOURCE_DIMENSION_TEXTURE2D
+            && desc.MipLevels == 1
+            && desc.DepthOrArraySize == 1
+            && desc.SampleDesc.Count == 1
+            && (desc.Width as u32, desc.Height) == picture
+            && family(desc.Format.0).is_some()
+            && family(desc.Format.0) == family(format.0);
+        if !plain {
+            return Resource::EMPTY;
+        }
+        let res = self.copy_hudless_source(host, list, plane, plane_state, at, buffer, format);
+        if !res.resource.is_null() {
+            once!(info, ?picture, ?buffer, "FidelityFX frame generation: using base hardware plane (VICTORY_PLANES=1) as HUD-less picture; the title's UI plane is kept out of interpolation");
+        }
+        res
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn copy_hudless_source(
+        &mut self,
+        host: &crate::host::Host,
+        list: &crate::host::HostList,
+        source: &ID3D12Resource,
+        source_state: D3D12_RESOURCE_STATES,
+        at: Option<(u32, u32)>,
+        buffer: (u32, u32),
+        format: DXGI_FORMAT,
+    ) -> Resource {
+        let Some(ffx_format) = surface_format(format) else {
             return Resource::EMPTY;
         };
         if self
@@ -1482,18 +1560,19 @@ impl Swap {
         let Some((full, ..)) = &self.hudless_full else {
             return Resource::EMPTY;
         };
-        list.keep(&title);
+        list.keep(source);
         list.keep(full);
         let read = Self::OVERLAY_STATE;
         let l = &list.list;
-        // SAFETY: an open list; our two textures, the title's copy kept in
-        // the common state between uses and ours in `read`.
+        // SAFETY: an open list; source is in `source_state` and `full` in `read`.
         unsafe {
-            l.ResourceBarrier(&[crate::host::transition(
-                &title,
-                D3D12_RESOURCE_STATE_COMMON,
-                D3D12_RESOURCE_STATE_COPY_SOURCE,
-            )]);
+            if source_state != D3D12_RESOURCE_STATE_COPY_SOURCE {
+                l.ResourceBarrier(&[crate::host::transition(
+                    source,
+                    source_state,
+                    D3D12_RESOURCE_STATE_COPY_SOURCE,
+                )]);
+            }
             match at {
                 Some((x, y)) => {
                     // Black around the picture, as the buffer has it.
@@ -1520,7 +1599,7 @@ impl Swap {
                         },
                     };
                     let from = D3D12_TEXTURE_COPY_LOCATION {
-                        pResource: std::mem::transmute_copy(&title),
+                        pResource: std::mem::transmute_copy(source),
                         Type: D3D12_TEXTURE_COPY_TYPE_SUBRESOURCE_INDEX,
                         Anonymous: D3D12_TEXTURE_COPY_LOCATION_0 {
                             SubresourceIndex: 0,
@@ -1534,19 +1613,26 @@ impl Swap {
                         read,
                         D3D12_RESOURCE_STATE_COPY_DEST,
                     )]);
-                    l.CopyResource(full, &title);
+                    l.CopyResource(full, source);
                 }
             }
-            l.ResourceBarrier(&[
-                crate::host::transition(full, D3D12_RESOURCE_STATE_COPY_DEST, read),
-                crate::host::transition(
-                    &title,
-                    D3D12_RESOURCE_STATE_COPY_SOURCE,
-                    D3D12_RESOURCE_STATE_COMMON,
-                ),
-            ]);
+            if source_state != D3D12_RESOURCE_STATE_COPY_SOURCE {
+                l.ResourceBarrier(&[
+                    crate::host::transition(full, D3D12_RESOURCE_STATE_COPY_DEST, read),
+                    crate::host::transition(
+                        source,
+                        D3D12_RESOURCE_STATE_COPY_SOURCE,
+                        source_state,
+                    ),
+                ]);
+            } else {
+                l.ResourceBarrier(&[crate::host::transition(
+                    full,
+                    D3D12_RESOURCE_STATE_COPY_DEST,
+                    read,
+                )]);
+            }
         }
-        once!(info, picture = ?size, buffer = ?buffer, "FidelityFX frame generation: the HUD-less picture (taken before the title's UI composite) goes with the generated frames; the title's UI is kept out of interpolation");
         Resource {
             resource: full.as_raw(),
             description: [ffi::TEXTURE_2D, ffx_format, buffer.0, buffer.1, 1, 1, 0, 0],
@@ -1992,5 +2078,14 @@ mod tests {
             "{line}"
         );
         set_status(Status::Off);
+    }
+
+    #[test]
+    fn stall_frame_skips_interpolation_and_resets() {
+        assert!(!is_stall_frame(16.6, false));
+        assert!(!is_stall_frame(80.0, false));
+        assert!(is_stall_frame(16.6, true));
+        assert!(is_stall_frame(250.0, false));
+        assert!(is_stall_frame(f32::NAN, false));
     }
 }

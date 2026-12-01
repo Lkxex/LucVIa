@@ -11947,7 +11947,19 @@ impl Host {
                 let at = boxed.map(|(_, at)| at);
                 let (x, y) = at.unwrap_or((0, 0));
                 let (w, h) = if boxed.is_some() { (width, height) } else { buffer_size };
-                let hudless = fg.hudless(self, copy, (width, height), at, buffer_size, format);
+                let mut hudless = fg.hudless(self, copy, (width, height), at, buffer_size, format);
+                if hudless.resource.is_null() && composed {
+                    hudless = fg.hudless_from_plane(
+                        self,
+                        copy,
+                        texture,
+                        state,
+                        (width, height),
+                        at,
+                        buffer_size,
+                        format,
+                    );
+                }
                 fg.before_present(frame, (x, y, w, h), hudless, || settle_now(WHY_SYNC))
             });
             match p.framegen.as_mut() {

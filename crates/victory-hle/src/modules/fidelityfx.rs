@@ -866,6 +866,12 @@ extern "C" fn ffxDispatch(context: *mut *mut c_void, desc: *mut Header) -> u32 {
         // (A C bool: its first byte, the reset of the history.)
         dispatch.settings[4] |= 1;
     }
+    if sanitize_temporal_delta(&mut dispatch.settings) {
+        once!(
+            info,
+            "FidelityFX: clamped anomalous/stall frame_time_ms and forced temporal reset to avoid ghosting"
+        );
+    }
     let list = dispatch.list.cast::<Object>().cast_const();
     victory_gpu::external::record(list, |list| {
         let code = match other.as_mut() {
@@ -984,6 +990,25 @@ fn record_dispatch(
         );
     }
     code
+}
+
+/// Clamps anomalous or stall frame deltas (> 200 ms, <= 0, or non-finite) and
+/// forces a temporal history reset (`settings[4] |= 1`) so FSR 3.1 and FrameGen
+/// drop stale history cleanly instead of smearing ghosts across scene cuts or
+/// shader-compilation hitches.
+fn sanitize_temporal_delta(settings: &mut [u32; 10]) -> bool {
+    let dt = f32::from_bits(settings[2]);
+    if !dt.is_finite() || dt <= 0.0 {
+        settings[2] = (1000.0f32 / 60.0).to_bits();
+        settings[4] |= 1;
+        return true;
+    }
+    if dt > 200.0 {
+        settings[2] = 100.0f32.to_bits();
+        settings[4] |= 1;
+        return true;
+    }
+    false
 }
 
 /// What frame generation's prepare pass takes from an upscaling whose
@@ -1256,5 +1281,25 @@ mod tests {
         assert_eq!(host_state(0x2), Some(0x8));
         assert_eq!(host_state(0x200), Some(0x10));
         assert_eq!(host_state(0x14), None);
+    }
+
+    #[test]
+    fn stall_delta_clamps_and_resets_temporal_history() {
+        let mut normal = [0u32; 10];
+        normal[2] = 33.3f32.to_bits();
+        assert!(!sanitize_temporal_delta(&mut normal));
+        assert_eq!(normal[4] & 0xff, 0);
+
+        let mut stalled = [0u32; 10];
+        stalled[2] = 1788.26f32.to_bits();
+        assert!(sanitize_temporal_delta(&mut stalled));
+        assert_eq!(f32::from_bits(stalled[2]), 100.0);
+        assert_eq!(stalled[4] & 0xff, 1);
+
+        let mut bad = [0u32; 10];
+        bad[2] = f32::NAN.to_bits();
+        assert!(sanitize_temporal_delta(&mut bad));
+        assert!(f32::from_bits(bad[2]).is_finite() && f32::from_bits(bad[2]) > 0.0);
+        assert_eq!(bad[4] & 0xff, 1);
     }
 }
