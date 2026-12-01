@@ -1,0 +1,153 @@
+﻿<#
+.SYNOPSIS
+    LucVIa v7 — Generic AMD RDNA2 (8 GB VRAM / 16 GB RAM) Launcher.
+.DESCRIPTION
+    Launches victory.exe with the unified LucVIa v7 profile:
+      - ReVIctory lock-free core + VRAM reservation + soft pages
+      - mimalloc + WC/GPU-RO copy-back elision + FILE_PHYSICAL sparse sections
+      - blackbebec D3D12 sparse tiled loose shadow windows (VICTORY_WINDOWS_SPARSE)
+      - RDNA2-safe MESH_LAUNCH, CARD_STEPS_JOIN=4096, RCAS sharpening, EARLY_DEPTH=0
+      - Optional PC AMD FSR 3.1.6 HUDLess 2x Frame Generation (-FrameGen)
+#>
+[CmdletBinding()]
+param(
+    [Parameter(Mandatory = $true)]
+    [string]$Exe,
+
+    [string]$DataDir = (Join-Path $env:LOCALAPPDATA "LucVIa"),
+    [string]$Console = "series-s",
+    [string]$FidelityFxDir = "",
+    [double]$Sharpen = 0.35,
+    [switch]$FrameGen,
+    [switch]$NoSparse,
+    [switch]$NoMeshLaunch,
+    [switch]$DebugBuild,
+    [switch]$DryRun
+)
+
+Set-StrictMode -Version Latest
+$ErrorActionPreference = "Stop"
+
+$RepoRoot = Split-Path -Parent $PSScriptRoot
+$BinName = if ($DebugBuild) { "target\debug\victory.exe" } else { "target\release\victory.exe" }
+$VictoryExe = Join-Path $RepoRoot $BinName
+
+if (-not (Test-Path -LiteralPath $VictoryExe)) {
+    throw "victory.exe not found at '$VictoryExe'. Run: cargo build --release --bin victory"
+}
+if (-not (Test-Path -LiteralPath $Exe)) {
+    throw "Title executable not found at '$Exe'."
+}
+
+$CacheDir = Join-Path $DataDir "cache"
+$LogDir   = Join-Path $DataDir "logs"
+$SaveDir  = Join-Path $DataDir "saves"
+New-Item -ItemType Directory -Force -Path $DataDir, $CacheDir, $LogDir, $SaveDir | Out-Null
+
+$Stamp = Get-Date -Format "yyyyMMdd-HHmmss"
+$LogFile = Join-Path $LogDir "lucvia-v7-$Stamp.log"
+
+# Resolve AMD FidelityFX DX12 directory if requested
+if ([string]::IsNullOrWhiteSpace($FidelityFxDir)) {
+    $LocalFfx = Join-Path $env:LOCALAPPDATA "LucVIa\fidelityfx"
+    $RepoFfx  = Join-Path $RepoRoot "bin\fidelityfx-2.4.0"
+    if (Test-Path -LiteralPath (Join-Path $LocalFfx "amd_fidelityfx_framegeneration_dx12.dll")) {
+        $FidelityFxDir = $LocalFfx
+    } elseif (Test-Path -LiteralPath (Join-Path $RepoFfx "amd_fidelityfx_framegeneration_dx12.dll")) {
+        $FidelityFxDir = $RepoFfx
+    }
+}
+
+$EnvMap = [ordered]@{
+    VICTORY_CACHE_DIR              = $CacheDir
+    VICTORY_DATA_DIR               = $DataDir
+    VICTORY_LOG_FILE               = $LogFile
+    VICTORY_CONSOLE                = $Console
+    # Core async relay & card steps (proven safe on Ryzen 5 5600 + 16 GB RAM; PORT_CONSTANTS=0)
+    VICTORY_PORT_CONSTANTS         = "0"
+    VICTORY_RELAY                  = "2"
+    VICTORY_RELAY_COPY             = "1"
+    VICTORY_WIDE_BACK              = "1"
+    VICTORY_CARD_REHASH_RUNS       = "1"
+    VICTORY_JOIN_COPIES            = "1"
+    VICTORY_INDIRECT_WINDOW        = "1"
+    VICTORY_INDIRECT_BATCH         = "2"
+    VICTORY_CARD_STEPS             = "1"
+    VICTORY_CARD_STEPS_JOIN        = "4096"
+    VICTORY_CARD_AWAKE             = "1"
+    VICTORY_SHOW_AFTER             = "1"
+    VICTORY_TEXTURE_NO_WAIT        = "1"
+    VICTORY_THIN                   = "1"
+    VICTORY_THIN_THREADS           = "10"
+    VICTORY_JOIN_PARTS             = "6"
+    VICTORY_UPLOAD_AHEAD           = "1"
+    VICTORY_MAP_THREADS            = "1"
+    VICTORY_TITLE_PRIORITIES       = "0"
+    VICTORY_AMBIENT                = "0.8"
+    VICTORY_TABLE_TEMPLATES        = "0"
+    VICTORY_DSTORAGE_PRIORITY      = "below"
+    VICTORY_PIPELINE_BOOK          = "1"
+    VICTORY_PIPELINE_WAIT_MS       = "50"
+    # Memory & copy-back elimination (16 GB RAM + 8 GB VRAM)
+    VICTORY_WC_NO_BACK             = "1"
+    VICTORY_WC_SUBRANGE_NO_BACK    = "1"
+    VICTORY_WC_NO_BACK_MIN_KB      = "4"
+    VICTORY_GPU_RO_SKIP            = "1"
+    VICTORY_FILE_PHYSICAL          = "1"
+    VICTORY_WATCH_LARGE_XMEM       = "1"
+    VICTORY_RESIDENCY              = "1"
+    VICTORY_POOL_BLOCK_MB          = "16"
+    VICTORY_TEXTURE_TURNS          = "1"
+    VICTORY_TEXTURES_IN_PC         = "1"
+    VICTORY_RAW_VIEW_CLAMP         = "1"
+    VICTORY_WINDOWS_SPARSE         = $(if ($NoSparse) { "0" } else { "1" })
+    VICTORY_BURY_LAG               = "4"
+    VICTORY_WINDOW_BUDGET_MB       = "96"
+    VICTORY_SNAPSHOT_POOL          = "24"
+    # RDNA2 GPU & visual guardrails
+    VICTORY_MESH_LAUNCH            = $(if ($NoMeshLaunch) { "0" } else { "1" })
+    VICTORY_JOIN_BARRIERS          = "1"
+    VICTORY_JOIN_BARRIERS_MORE     = "1"
+    VICTORY_JOIN_CLAMP_BARRIERS    = "1"
+    VICTORY_TARGET_BARRIERS        = "1"
+    VICTORY_EARLY_DEPTH            = "0"
+    VICTORY_BVH_BUILDER            = "0"
+    VICTORY_SHARPEN                = $Sharpen.ToString("0.##", [Globalization.CultureInfo]::InvariantCulture)
+    VICTORY_PLANES                 = "1"
+    VICTORY_FRAME_INTERVAL_MS      = "0"
+    VICTORY_SKIP_BINK              = "intro"
+}
+
+if ($FrameGen) {
+    if ([string]::IsNullOrWhiteSpace($FidelityFxDir)) {
+        throw "-FrameGen requires AMD FidelityFX DX12 DLLs. Place them in '$env:LOCALAPPDATA\LucVIa\fidelityfx' or pass -FidelityFxDir."
+    }
+    $EnvMap["VICTORY_FIDELITYFX_DIR"]    = $FidelityFxDir
+    $EnvMap["VICTORY_FSR_PC"]            = "1"
+    $EnvMap["VICTORY_FSR_VERSION"]       = "3"
+    $EnvMap["VICTORY_FRAMEGEN_VERSION"]  = "3"
+    $EnvMap["VICTORY_FSR_FRAMEGEN"]      = "1"
+    $EnvMap["VICTORY_FRAMEGEN_HUDLESS"]  = "1"
+} else {
+    $EnvMap["VICTORY_FSR_PC"]            = "0"
+    $EnvMap["VICTORY_FSR_FRAMEGEN"]      = "0"
+}
+
+foreach ($kv in $EnvMap.GetEnumerator()) {
+    [Environment]::SetEnvironmentVariable($kv.Key, $kv.Value, "Process")
+}
+
+$ModeLabel = if ($FrameGen) { "FSR 3.1.6 HUDLess 2x FrameGen" } else { "Pure Native RDNA2" }
+Write-Host "=== LucVIa v7 ($ModeLabel) ===" -ForegroundColor Cyan
+Write-Host "Binary : $VictoryExe"
+Write-Host "Title  : $Exe"
+Write-Host "Data   : $DataDir"
+Write-Host "Log    : $LogFile"
+
+if ($DryRun) {
+    Write-Host "[DryRun] Environment configured; skipping launch." -ForegroundColor Yellow
+    return
+}
+
+& $VictoryExe run $Exe --execute --console $Console
+exit $LASTEXITCODE
