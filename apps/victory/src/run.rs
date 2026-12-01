@@ -102,12 +102,18 @@ pub fn run(
     victory_hle::modules::lifecycle::wait_for_previous();
     let cfg = victory_core::Config::load()?;
     let mut fsr = fsr_4k::FsrPreset::requested()?;
+    let fsr_pc_requested = std::env::var_os("VICTORY_FSR_PC").is_some_and(|v| v == "1");
     // Without VICTORY_FSR_4K at launch: what the overlay's menu chose for the
-    // next start, if anything (Game settings, "PC FSR upscaler").
-    let from_menu = fsr.is_none() && std::env::var_os("VICTORY_FSR_4K").is_none() && {
-        fsr = fsr_4k::FsrPreset::saved();
-        fsr.is_some()
-    };
+    // next start, if anything (Game settings, "PC FSR upscaler"). Skip on
+    // Series S when VICTORY_FSR_PC=1 is explicitly requested so the Series-X
+    // 4K preset does not block Series S PC FidelityFX loading.
+    let from_menu = fsr.is_none()
+        && std::env::var_os("VICTORY_FSR_4K").is_none()
+        && !(fsr_pc_requested && !matches!(console, Console::SeriesX))
+        && {
+            fsr = fsr_4k::FsrPreset::saved();
+            fsr.is_some()
+        };
     let original = std::fs::read(exe).with_context(|| format!("reading {}", exe.display()))?;
     let mut prepared = victory_loader::prepare(&original)?;
     let hash = prepared.original_hash.to_hex();
@@ -140,7 +146,8 @@ pub fn run(
             }
             Err(e) => return Err(e),
         }
-    } else if std::env::var_os("VICTORY_FSR_PC").is_some_and(|v| v == "1") {
+    }
+    if !pc_fsr && fsr_pc_requested {
         if let Some(dir) = cfg.fidelityfx_dir.as_deref() {
             match victory_hle::modules::fidelityfx::use_host_dir(dir) {
                 Ok(()) => {

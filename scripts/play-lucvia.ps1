@@ -17,7 +17,7 @@ param(
     [string]$DataDir = (Join-Path $env:LOCALAPPDATA "LucVIa"),
     [string]$Console = "series-s",
     [string]$FidelityFxDir = "",
-    [double]$Sharpen = 0.35,
+    [double]$Sharpen = 0.0,
     [switch]$FrameGen,
     [switch]$NoSparse,
     [switch]$NoMeshLaunch,
@@ -141,23 +141,28 @@ $EnvMap = [ordered]@{
     VICTORY_EARLY_DEPTH            = "0"
     VICTORY_BVH_BUILDER            = "0"
     VICTORY_SHARPEN                = $Sharpen.ToString("0.##", [Globalization.CultureInfo]::InvariantCulture)
+    VICTORY_TITLE_QUALITY          = "volumetricsQuality=1,waterQuality=1,mirrorQuality=0,decalQuality=1,waterLightingQuality=1,scatteringVolumeQuality=0"
     VICTORY_PLANES                 = "1"
     VICTORY_FRAME_INTERVAL_MS      = "0"
     VICTORY_SKIP_BINK              = "intro"
+}
+
+if (-not [string]::IsNullOrWhiteSpace($FidelityFxDir)) {
+    $EnvMap["VICTORY_FIDELITYFX_DIR"]    = $FidelityFxDir
+    $EnvMap["VICTORY_FSR_PC"]            = "1"
+    $EnvMap["VICTORY_FSR_VERSION"]       = "3"
+    $EnvMap["VICTORY_FRAMEGEN_VERSION"]  = "3"
+} else {
+    $EnvMap["VICTORY_FSR_PC"]            = "0"
 }
 
 if ($FrameGen) {
     if ([string]::IsNullOrWhiteSpace($FidelityFxDir)) {
         throw "-FrameGen requires AMD FidelityFX DX12 DLLs. Place them in '$env:LOCALAPPDATA\LucVIa\fidelityfx' or pass -FidelityFxDir."
     }
-    $EnvMap["VICTORY_FIDELITYFX_DIR"]    = $FidelityFxDir
-    $EnvMap["VICTORY_FSR_PC"]            = "1"
-    $EnvMap["VICTORY_FSR_VERSION"]       = "3"
-    $EnvMap["VICTORY_FRAMEGEN_VERSION"]  = "3"
     $EnvMap["VICTORY_FSR_FRAMEGEN"]      = "1"
     $EnvMap["VICTORY_FRAMEGEN_HUDLESS"]  = "1"
 } else {
-    $EnvMap["VICTORY_FSR_PC"]            = "0"
     $EnvMap["VICTORY_FSR_FRAMEGEN"]      = "0"
 }
 
