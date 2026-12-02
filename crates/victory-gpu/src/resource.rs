@@ -2350,15 +2350,31 @@ pub(crate) static ROOM_BY_HOLES: std::sync::atomic::AtomicU64 = std::sync::atomi
 /// 238), and the queue was refused from the first world frame on. With
 /// their room kept, the queue stops that much earlier while the world
 /// loads and gets it back as the targets are made.
+/// Default render-target VRAM reservation in MiB by local GPU budget:
+/// Series X 4K needs ~3 GiB, whereas <= 10 GiB cards (typically Series S
+/// 1080p-class, ~1.3 GiB of targets) never reach half of 3 GiB to trigger
+/// `targets_kept` settling, which otherwise permanently locks ~1.8 GiB away
+/// from textures and forces tens of thousands of textures to low-res mips.
+#[cfg(any(windows, test))]
+fn default_targets_room_mb(vram_budget: Option<u64>) -> u64 {
+    match vram_budget {
+        Some(budget) if budget <= 10 << 30 => 1408,
+        _ => 3072,
+    }
+}
+
 #[cfg(windows)]
 pub(crate) fn targets_room_kept() -> u64 {
     use std::sync::atomic::Ordering::Relaxed;
     static MOST: std::sync::OnceLock<u64> = std::sync::OnceLock::new();
     let most = *MOST.get_or_init(|| {
+        let budget = crate::host::host()
+            .and_then(|h| h.video_memory())
+            .map(|[budget, ..]| budget);
         std::env::var("VICTORY_CARD_ROOM_FOR_TARGETS_MB")
             .ok()
             .and_then(|v| v.trim().parse::<u64>().ok())
-            .map_or(3072 << 20, |mb| mb.min(8192) << 20)
+            .map_or(default_targets_room_mb(budget) << 20, |mb| mb.min(8192) << 20)
     });
     // Every host texture's bytes less those of the copies the title fills.
     let targets = HOST_TEXTURES[1].load(Relaxed).saturating_sub(KINDS[1].load(Relaxed));
@@ -6504,5 +6520,23 @@ float4 lit() : SV_Target { return 1.0; }
         let d = unsafe { more.texture.GetDesc() };
         assert_eq!((more.base, d.Width, d.MipLevels), (0, 256, 9));
         assert!(more.serial != copy.serial && more.grown.load(std::sync::atomic::Ordering::Relaxed));
+    }
+
+    #[test]
+    fn targets_room_scales_for_8gb_cards_and_settles_at_series_s_footprint() {
+        const GIB: u64 = 1 << 30;
+        const MIB: u64 = 1 << 20;
+        assert_eq!(default_targets_room_mb(Some(7 * GIB)), 1408);
+        assert_eq!(default_targets_room_mb(Some(8 * GIB)), 1408);
+        assert_eq!(default_targets_room_mb(Some(10 * GIB)), 1408);
+        assert_eq!(default_targets_room_mb(Some(12 * GIB)), 3072);
+        assert_eq!(default_targets_room_mb(None), 3072);
+        // Series S render targets (~1,295 MiB) exceed half of 1,408 MiB (704 MiB),
+        // so settling runs and releases the phantom ~1.8 GiB reservation.
+        let most = default_targets_room_mb(Some(8 * GIB)) * MIB;
+        let targets = 1295 * MIB;
+        assert!(targets >= most / 2);
+        assert_eq!(targets_kept(most, targets, Some(1000), 15_000), most - targets);
+        assert!(targets_kept(most, targets, Some(1000), 15_000) <= 256 * MIB);
     }
 }

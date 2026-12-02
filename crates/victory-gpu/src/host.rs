@@ -675,8 +675,10 @@ fn sweep() {
     #[cfg(feature = "diagnostics")]
     crate::book::check();
     crate::residency::refresh();
-    if crate::residency::pressured() {
-        trim_spare_chunks();
+    if crate::residency::critical_commit() {
+        trim_spare_chunks_to(0);
+    } else if crate::residency::pressured() {
+        trim_spare_chunks_to(SPARE_WARM_PRESSURED);
     }
     // Under the commit floor (`crate::commit`): the spare things this module
     // keeps go too. (The windows, staging buffers and host textures go by
@@ -684,7 +686,7 @@ fn sweep() {
     // `crate::pool::room`.)
     crate::commit::sample();
     crate::commit::valve(|| {
-        trim_spare_chunks();
+        trim_spare_chunks_to(0);
         trim_batch_buffers();
         preludes::trim(FINISHED.load(Ordering::Acquire));
     });
@@ -1515,7 +1517,7 @@ struct BatchBuf(ID3D12Resource);
 unsafe impl Send for BatchBuf {}
 
 static SPARE_BATCH: Mutex<Vec<BatchBuf>> = Mutex::new(Vec::new());
-const SPARE_BATCH_MAX: usize = 64;
+const SPARE_BATCH_MAX: usize = 96;
 
 fn take_batch_buffer(size: u64) -> Option<ID3D12Resource> {
     let taken = {
@@ -1538,8 +1540,10 @@ fn give_batch_buffers(buffers: Vec<ID3D12Resource>) {
     if buffers.is_empty() {
         return;
     }
-    // (Under the commit's low line, `crate::commit`, the fewer.)
-    let limit = if keep_freed() && !crate::commit::low() { SPARE_BATCH_MAX } else { 16 };
+    // Keep the active working set (up to 96 batch buffers) unless the commit
+    // valve is actually pressed (< 4 GiB); shrinking to 16 at commit::low()
+    // (< 8 GiB) destroys and recreates ~13k batch buffers with MakeResident stalls.
+    let limit = if keep_freed() && !crate::commit::pressed() { SPARE_BATCH_MAX } else { 16 };
     let mut overflow = Vec::new();
     {
         let mut spare = SPARE_BATCH.lock().unwrap_or_else(|e| e.into_inner());
@@ -2344,8 +2348,24 @@ const SCRATCH_CHUNK: u64 = 4 << 20;
 const SCRATCH_FIRST: u64 = 256 << 10;
 /// The most bytes of chunks kept while no list holds them.
 const SPARE_MOST: u64 = 128 << 20;
+/// Warm floor kept across pressured sweeps on 16 GiB hosts so active frame
+/// scratch chunks are reused instead of re-allocated with MakeResident stalls.
+const SPARE_WARM_PRESSURED: u64 = 192 << 20;
+/// Cap kept on <= 32 GiB hosts or under commit::low() while commit is not
+/// critically pressed: covers the ~153-191 MiB active frame working set.
+const SPARE_LIMITED: u64 = 256 << 20;
 /// The same with [`keep_freed`].
 const SPARE_KEPT: u64 = 1 << 30;
+
+fn spare_chunk_limit(keep_freed: bool, limited_host_ram: bool, commit_low: bool, commit_pressed: bool) -> u64 {
+    if !keep_freed || commit_pressed {
+        SPARE_MOST
+    } else if limited_host_ram || commit_low {
+        SPARE_LIMITED
+    } else {
+        SPARE_KEPT
+    }
+}
 
 /// Whether lists share their scratch chunks: a list takes a chunk when it
 /// first needs one, a small one first, and gives all of them back when it
@@ -2426,9 +2446,12 @@ fn give_chunks(chunks: Vec<(Chunk, u64)>) {
         let mut spare = SPARE.lock().unwrap_or_else(|e| e.into_inner());
         for (chunk, size) in chunks {
             let back = if scratch_pool() {
-                // (Under the commit's low line, `crate::commit`, the fewer.)
-                let keep = keep_freed() && !crate::residency::limited_host_ram() && !crate::commit::low();
-                let limit = if keep { SPARE_KEPT } else { SPARE_MOST };
+                let limit = spare_chunk_limit(
+                    keep_freed(),
+                    crate::residency::limited_host_ram(),
+                    crate::commit::low(),
+                    crate::commit::pressed(),
+                );
                 spare.give(chunk, size, limit)
             } else {
                 Some(chunk)
@@ -2450,17 +2473,36 @@ fn give_chunks(chunks: Vec<(Chunk, u64)>) {
     drop(freed);
 }
 
-/// Lets go of the scratch chunks kept idle, when the system is short of
-/// memory (`VICTORY_RESIDENCY=1`, [`crate::residency::pressured`]).
-fn trim_spare_chunks() {
+/// Trims the oldest kept scratch chunks until at most `keep_bytes` remain
+/// (0 drains everything under emergency commit pressure). Because [`Spare::take`]
+/// pops from the back (LIFO), draining from the front preserves the hot frame
+/// working set and avoids 13k+ per-second `MakeResident` churn.
+fn trim_spare_chunks_to(keep_bytes: u64) {
     let freed: Vec<(Chunk, u64)> = {
         let mut spare = SPARE.lock().unwrap_or_else(|e| e.into_inner());
-        if spare.kept.is_empty() {
+        if spare.kept.is_empty() || spare.bytes <= keep_bytes {
             return;
         }
-        spare.bytes = 0;
-        std::mem::take(&mut spare.kept)
+        if keep_bytes == 0 {
+            spare.bytes = 0;
+            std::mem::take(&mut spare.kept)
+        } else {
+            let mut drop_count = 0usize;
+            let mut left = spare.bytes;
+            for (_, size) in &spare.kept {
+                if left <= keep_bytes {
+                    break;
+                }
+                left = left.saturating_sub(*size);
+                drop_count += 1;
+            }
+            spare.bytes = left;
+            spare.kept.drain(..drop_count).collect()
+        }
     };
+    if freed.is_empty() {
+        return;
+    }
     let count = freed.len() as u64;
     let bytes: u64 = freed.iter().map(|(_, s)| *s).sum();
     ALIVE[1].fetch_sub(count, Ordering::Relaxed);
@@ -13968,6 +14010,15 @@ mod batch {   // Batch::texture_due lives here; `mod tests` is already taken at 
         assert_eq!(super::pillarbox((3840, 2160), (3754, 2112)), None);
         assert_eq!(super::pillarbox((3840, 2160), (2560, 1440)), None);
         assert_eq!(super::pillarbox((3840, 2160), (5120, 1440)), None);
+    }
+
+    #[test]
+    fn spare_chunk_limit_preserves_working_set_on_16gb_hosts() {
+        assert_eq!(super::spare_chunk_limit(true, true, false, false), super::SPARE_LIMITED);
+        assert_eq!(super::spare_chunk_limit(true, false, true, false), super::SPARE_LIMITED);
+        assert_eq!(super::spare_chunk_limit(true, true, true, true), super::SPARE_MOST);
+        assert_eq!(super::spare_chunk_limit(false, false, false, false), super::SPARE_MOST);
+        assert_eq!(super::spare_chunk_limit(true, false, false, false), super::SPARE_KEPT);
     }
 }
 
