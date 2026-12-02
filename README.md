@@ -9,7 +9,7 @@
   Focused on Radeon RX 6600 8 GB, 16 GB system RAM, and AMD FSR 3.1.6.
 </p>
 
-**Prologue result.** Approximately **25–30 displayed FPS** in parts of the prologue on an RX 6600 and Ryzen 5 5600 with Frame Generation enabled. This is a project-reported observation and includes generated frames.
+**Prologue result.** Approximately **25–30 displayed FPS** in parts of the prologue on an RX 6600 and Ryzen 5 5600 with Frame Generation enabled. With upscaling enabled and Frame Generation disabled, the reported base rate is **approximately 10–15 FPS**.
 
 [Prologue benchmark](#prologue-benchmark) · [Build and launch](#quick-start-windows-11--amd-rdna2) · [Asset policy](docs/asset-policy.md)
 
@@ -49,8 +49,9 @@ LucVIa v7 rebases onto the modern lock-free `ReVIctory` core (`vram.rs`, `soft.r
 | Build | Hardware | Profile | Displayed frame rate |
 | --- | --- | --- | --- |
 | LucVIa v7 | Radeon RX 6600 8 GB, Ryzen 5 5600, 16 GB DDR4, Windows 11 | Series S, AMD FSR 3.1.6 upscaling from 720p to 1080p, HUD-less 2x Frame Generation | **Approximately 25–30 FPS** |
+| LucVIa v7 | Radeon RX 6600 8 GB, Ryzen 5 5600, 16 GB DDR4, Windows 11 | Series S, 720p to 1080p upscaling, Frame Generation off | **Approximately 10–15 FPS** |
 
-The range is a project-reported observation in parts of the prologue with Frame Generation on. It includes generated frames. Base FPS, frame-time percentiles, and sustained performance across the entire prologue were not measured for this observation. Scene-transition stalls and texture pop-in are still under investigation.
+The ranges are project-reported observations in parts of the prologue. The Frame Generation result includes generated frames. The Frame Generation-off result uses upscaling. Frame-time percentiles and sustained performance across the entire prologue are unverified. Scene-transition stalls and texture pop-in are still under investigation.
 
 ## Quick Start (Windows 11 + AMD RDNA2)
 
