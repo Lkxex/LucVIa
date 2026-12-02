@@ -81,8 +81,21 @@ fn has_growth_reserve(commit: u64, bake: bool) -> bool {
     commit >= if bake { 128 * MIB } else { 384 * MIB }
 }
 
-/// Leave commit for game allocations and submissions already in flight while
-/// still letting bindless textures and one-shot material bakes upload.
+fn has_non_local_upload_reserve(non_local_free: u64, bake: bool) -> bool {
+    non_local_free >= if bake { 128 * MIB } else { 256 * MIB }
+}
+
+fn has_non_local_growth_reserve(non_local_free: u64, bake: bool) -> bool {
+    non_local_free >= if bake { 128 * MIB } else { 512 * MIB }
+}
+
+/// Latest WDDM non-local (PC shared with GPU) headroom in bytes (`u64::MAX` if unknown).
+pub(crate) fn non_local_free() -> u64 {
+    NON_LOCAL_FREE.load(Ordering::Relaxed)
+}
+
+/// Leave commit and WDDM shared GPU memory for game allocations and submissions
+/// already in flight while still letting bindless textures and one-shot material bakes upload.
 pub(crate) fn admit_texture_pass(bake: bool) -> bool {
     let now = crate::host::coarse_ms();
     if now < RETRY_UPLOAD_AT.load(Ordering::Relaxed) {
@@ -91,7 +104,7 @@ pub(crate) fn admit_texture_pass(bake: bool) -> bool {
     if !on() {
         return true;
     }
-    has_upload_reserve(sample_commit(now), bake)
+    has_upload_reserve(sample_commit(now), bake) && has_non_local_upload_reserve(non_local_free(), bake)
 }
 
 /// Whether the staging allocator may commit a brand-new OS upload buffer
@@ -105,7 +118,7 @@ pub(crate) fn allow_staging_growth(bake: bool) -> bool {
     if now < RETRY_UPLOAD_AT.load(Ordering::Relaxed) {
         return false;
     }
-    has_growth_reserve(sample_commit(now), bake)
+    has_growth_reserve(sample_commit(now), bake) && has_non_local_growth_reserve(non_local_free(), bake)
 }
 
 pub(crate) fn limited_host_ram() -> bool {
@@ -259,5 +272,16 @@ mod tests {
         assert_eq!(prefetch_limit(512 << 20, true, false, false, 0), 64 << 20);
         assert_eq!(prefetch_limit(512 << 20, true, true, false, 0), 16 << 20);
         assert_eq!(prefetch_limit(192 << 20, false, false, false, 0), 192 << 20);
+    }
+
+    #[test]
+    fn non_local_shared_gpu_headroom_gates_upload_and_growth() {
+        assert!(!has_non_local_upload_reserve(64 * MIB, true));
+        assert!(has_non_local_upload_reserve(128 * MIB, true));
+        assert!(!has_non_local_upload_reserve(128 * MIB, false));
+        assert!(has_non_local_upload_reserve(256 * MIB, false));
+        assert!(!has_non_local_growth_reserve(384 * MIB, false));
+        assert!(has_non_local_growth_reserve(512 * MIB, false));
+        assert!(has_non_local_growth_reserve(128 * MIB, true));
     }
 }

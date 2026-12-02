@@ -3446,15 +3446,19 @@ impl State {
         };
         // (`VICTORY_RESIDENCY=1`, codec-d/cool_fox: the frame's ceiling while
         // the system is short of memory, after the catch-up and early budgets;
-        // not for a bake, which samples its textures at once.)
+        // not for a bake, which samples its textures at once. Under active
+        // pressure or critical commit/shared-GPU headroom, enforce the ceiling
+        // even when `VICTORY_TEXTURE_STAGE_MB` was set explicitly.)
         let required = PASS_BUDGET.get().is_some_and(|(_, _, bake)| bake);
-        let bytes_at_most = if required || asked.is_some() {
+        let pressured = crate::residency::pressured();
+        let critical = crate::residency::critical_commit();
+        let bytes_at_most = if required || (asked.is_some() && !pressured && !critical) {
             bytes_at_most
         } else {
             crate::residency::prefetch_limit(
                 bytes_at_most,
-                crate::residency::pressured(),
-                crate::residency::critical_commit(),
+                pressured,
+                critical,
                 crate::residency::limited_host_ram(),
                 crate::texture::live_staging_bytes(),
             )

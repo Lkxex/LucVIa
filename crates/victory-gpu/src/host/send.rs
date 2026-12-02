@@ -121,8 +121,24 @@ unsafe impl Send for Memory {}
 static SPARE: Mutex<Vec<Memory>> = Mutex::new(Vec::new());
 
 /// At most this much is kept (of the card's memory, with [`on_card`]).
+/// On <= 32 GiB RAM hosts (`VICTORY_RESIDENCY=1`), cap idle shared send buffers
+/// at 128 MiB so one-shot loading submissions (e.g. 512 MiB) never camp on
+/// WDDM shared GPU memory.
 fn kept() -> u64 {
-    if on_card() { 256 << 20 } else { 768 << 20 }
+    if on_card() {
+        256 << 20
+    } else if crate::residency::limited_host_ram() {
+        128 << 20
+    } else {
+        768 << 20
+    }
+}
+
+/// Whether a spare buffer of `spare_size` is a sensible fit for `needed` bytes
+/// without letting a small submission refresh the idle timer of a huge buffer.
+fn spare_fits(spare_size: u64, needed: u64) -> bool {
+    let ceiling = needed.max(8 << 20).saturating_mul(4);
+    spare_size >= needed && spare_size <= ceiling
 }
 
 /// Whether the memory lies in the card's memory, written by the CPU through
@@ -140,7 +156,12 @@ fn on_card() -> bool {
 fn memory(host: &Host, size: u64) -> Option<Memory> {
     {
         let mut spare = SPARE.lock().unwrap_or_else(|e| e.into_inner());
-        let fit = spare.iter().enumerate().filter(|(_, m)| m.size >= size).min_by_key(|(_, m)| m.size).map(|(i, _)| i);
+        let fit = spare
+            .iter()
+            .enumerate()
+            .filter(|(_, m)| spare_fits(m.size, size))
+            .min_by_key(|(_, m)| m.size)
+            .map(|(i, _)| i);
         if let Some(i) = fit {
             return Some(spare.swap_remove(i));
         }
@@ -371,5 +392,25 @@ impl Own {
     /// The memory, to be kept until the submission has run.
     pub(super) fn memory(self) -> Memory {
         self.memory
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::spare_fits;
+
+    #[test]
+    fn small_submission_does_not_pin_oversized_send_buffer() {
+        const MIB: u64 = 1 << 20;
+        // A 20 MiB submission reuses 32 MiB or 64 MiB, but refuses a 512 MiB
+        // loading-screen spare so the oversized buffer can age out and free.
+        assert!(spare_fits(32 * MIB, 20 * MIB));
+        assert!(spare_fits(64 * MIB, 20 * MIB));
+        assert!(!spare_fits(512 * MIB, 20 * MIB));
+        // Tiny submissions still reuse up to 32 MiB (4 * 8 MiB floor).
+        assert!(spare_fits(32 * MIB, MIB));
+        assert!(!spare_fits(64 * MIB, MIB));
+        // Too-small spare never fits.
+        assert!(!spare_fits(16 * MIB, 20 * MIB));
     }
 }

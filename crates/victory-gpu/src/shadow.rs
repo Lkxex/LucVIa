@@ -3718,19 +3718,6 @@ pub(crate) fn let_go_idle() {
     const IDLE_FRAMES: u64 = 4;
     let budget = window_budget();
     let mut idle_ms = crate::host::ram_idle_ms(crate::host::available_ram());
-    // Under 4 GiB left (free memory or commit): what the translating threads'
-    // caches of made views keep goes too, every 2 s at most, so the windows
-    // only those caches hold can go at the next sweeps.
-    if idle_ms < 10_000 {
-        static ANEW: AtomicU64 = AtomicU64::new(0);
-        let now = crate::host::now_ms();
-        let last = ANEW.load(Ordering::Relaxed);
-        if now >= last + 2_000 && ANEW.compare_exchange(last, now, Ordering::Relaxed, Ordering::Relaxed).is_ok() {
-            crate::descriptor::host::mirror_caches_anew();
-            let_go_held_everywhere();
-            LET_GO[2].fetch_add(1, Ordering::Relaxed);
-        }
-    }
     let mut keep = u64::MAX;
     if let Some(bytes) = budget
         && let Some((working, private, free, commit, total, limit)) = crate::host::ram_sample()
@@ -3747,6 +3734,34 @@ pub(crate) fn let_go_idle() {
                 idle_ms = idle_ms.min(2_000);
                 keep = bytes / 2;
             }
+        }
+    }
+    // Also react to WDDM non-local shared GPU memory headroom (50% of host RAM
+    // on Windows): even when pagefile commit is large, exceeding the shared GPU
+    // cap fails D3D12 upload/shared allocations with E_OUTOFMEMORY (0x8007000E).
+    let non_local_free = crate::residency::non_local_free();
+    if non_local_free <= 1536 << 20 {
+        idle_ms = idle_ms.min(2_000);
+        if let Some(bytes) = budget {
+            keep = keep.min(bytes / 2);
+        }
+    } else if non_local_free <= 2304 << 20 {
+        idle_ms = idle_ms.min(5_000);
+        if let Some(bytes) = budget {
+            keep = keep.min(bytes);
+        }
+    }
+    // Under 4 GiB left (free memory/commit), High RAM band, or tight WDDM
+    // shared GPU memory: flush translating threads' view caches every 2 s at
+    // most so loose windows held only by those caches can be freed next sweep.
+    if idle_ms < 10_000 {
+        static ANEW: AtomicU64 = AtomicU64::new(0);
+        let now = crate::host::now_ms();
+        let last = ANEW.load(Ordering::Relaxed);
+        if now >= last + 2_000 && ANEW.compare_exchange(last, now, Ordering::Relaxed, Ordering::Relaxed).is_ok() {
+            crate::descriptor::host::mirror_caches_anew();
+            let_go_held_everywhere();
+            LET_GO[2].fetch_add(1, Ordering::Relaxed);
         }
     }
     let by_ram = idle_ms;
@@ -7226,18 +7241,15 @@ fn lookup_slow(address: u64, len: u64, any: bool) -> Option<Arc<Shadow>> {
 /// [`window`] cuts the windows of asks that give a length on a finer grid.
 const WINDOW: u64 = 4 << 20;
 
-/// The grid for bounded requests. On a 16 GiB host with memory residency
-/// management enabled, smaller windows avoid allocating a 4 MiB block
-/// for one small view. The grid is fixed for the session so the same
-/// request keeps finding the same copy. Root addresses keep the 4 MiB
-/// grid, since a shader can reach the rest of the cell.
+/// The grid for bounded requests. Defaults to the 4 MiB [`WINDOW`] grid so
+/// sized and unsized asks share the same cell starts and never duplicate
+/// overlapping 1 MiB + 4 MiB windows in WDDM shared memory (`VICTORY_WINDOW_KB`
+/// still lets callers opt into a smaller power-of-two grid explicitly).
 fn window() -> u64 {
     static GRID: std::sync::OnceLock<u64> = std::sync::OnceLock::new();
     *GRID.get_or_init(|| {
         let kb = std::env::var("VICTORY_WINDOW_KB").ok().and_then(|v| v.trim().parse::<u64>().ok());
-        let compact = crate::residency::on()
-            && crate::host::ram_sample().is_some_and(|(_, _, _, _, total, _)| total <= 16 << 30);
-        window_grid(kb, compact)
+        window_grid(kb, false)
     })
 }
 
@@ -7375,13 +7387,6 @@ pub(crate) fn small_buffer_in(address: u64, len: u64, most: u64) -> bool {
 /// last taken, and only dwords that changed since go up.
 /// Shared card-memory cap and usage for [`by_address`] and [`by_address_in`].
 fn by_address_budget(host: &crate::host::Host, len: u64) -> Option<&'static AtomicU64> {
-    // When the ray-tracing BVH builder is off on <= 10 GiB VRAM cards, keep
-    // by-address arenas in PC shared memory instead of locking 80+ MB of GDDR6.
-    if !crate::pipeline::builder_runs()
-        && host.video_memory().is_some_and(|[budget, ..]| budget <= 10 << 30)
-    {
-        return None;
-    }
     static MOST: std::sync::OnceLock<u64> = std::sync::OnceLock::new();
     static USED: AtomicU64 = AtomicU64::new(0);
     let most = *MOST.get_or_init(|| {
