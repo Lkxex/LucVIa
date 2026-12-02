@@ -641,30 +641,40 @@ fn state() -> std::sync::MutexGuard<'static, Option<State>> {
 
 /// The title's reset (a camera cut), taken by the next generation.
 static RESET: AtomicBool = AtomicBool::new(false);
-/// Set when a prepare pass saw a long stall or explicit camera reset so the
-/// next present skips synthesizing an interpolated frame across the cut.
-static STALL_RESET: AtomicBool = AtomicBool::new(false);
+/// The prepare recorded on a list and the cut it belongs to.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+struct SubmittedPrepare {
+    id: u64,
+    reset: bool,
+}
 
-/// Whether a prepare pass represents a camera cut or long stall (> 160 ms)
-/// where generating an interpolated frame would produce severe ghosting.
+impl SubmittedPrepare {
+    fn submit(&mut self, marker: u64) {
+        self.id = marker >> 1;
+        self.reset |= marker & 1 != 0;
+    }
+
+    fn can_generate(self, switched_on: bool, has_context: bool, has_picture: bool) -> bool {
+        switched_on && has_context && has_picture && self.id != 0 && !self.reset
+    }
+}
+
+/// Whether a prepare pass represents a camera cut or long stall (> 160 ms).
 fn is_stall_frame(frame_time_ms: f32, reset: bool) -> bool {
     reset || !frame_time_ms.is_finite() || frame_time_ms > 160.0
 }
-/// The title frame (present number) of the last prepare, and prepares since
-/// the last present.
-static PREPARED_FOR: AtomicU64 = AtomicU64::new(0);
-static PREPARES: AtomicU64 = AtomicU64::new(0);
+
+static SUBMITTED_PREPARE: Mutex<SubmittedPrepare> =
+    Mutex::new(SubmittedPrepare { id: 0, reset: false });
 /// The number of the last pass recorded.
 static PREPARE_ID: AtomicU64 = AtomicU64::new(0);
 
-/// The list with prepare pass `id` is being submitted. Lists are translated
-/// ahead of the presents before them: numbered by the present it was recorded
-/// at, a pass was put with another frame's picture (motion of one frame over
-/// the pixels of another), or two had one number.
-pub(crate) fn submitted_prepare(id: u64) {
-    PREPARED_FOR.store(id, Relaxed);
-    PREPARES.fetch_add(1, Relaxed);
+/// Records a prepare only when the list containing it is submitted. A list
+/// recorded ahead (or discarded before submission) cannot reset another frame.
+pub(crate) fn submitted_prepare(marker: u64) {
+    SUBMITTED_PREPARE.lock().unwrap_or_else(|e| e.into_inner()).submit(marker);
 }
+
 /// The prepare pass is sent with the camera vectors (the DLL refused the
 /// first form).
 static PREPARE_V2: AtomicBool = AtomicBool::new(false);
@@ -857,12 +867,8 @@ pub fn prepare(list: &crate::external::Recording<'_>, inputs: &PrepareInputs) ->
         );
         return false;
     }
-    if is_stall_frame(inputs.frame_time_ms, inputs.reset) {
-        RESET.store(true, Relaxed);
-        STALL_RESET.store(true, Relaxed);
-    }
     PREPARE_ID.store(frame, Relaxed);
-    list.prepared(frame);
+    list.prepared(frame, is_stall_frame(inputs.frame_time_ms, inputs.reset));
     if frame.is_multiple_of(60) {
         tracing::info!(
             frame,
@@ -1015,19 +1021,6 @@ fn configuration(
     }
 }
 
-/// Whether a present of title frame `frame` gets a generated frame before it:
-/// switched on, a context, and a prepare pass recorded for it (or, the title
-/// recording ahead of what is shown, one since the last present).
-fn generates(
-    switched_on: bool,
-    has_context: bool,
-    prepared_for: u64,
-    prepares: u64,
-    frame: u64,
-) -> bool {
-    switched_on && has_context && (prepared_for == frame || prepares > 0)
-}
-
 /// The presented frame rate from the swap chain's statistics over
 /// `seconds`, if they are plausible for `real` frames: at least as many,
 /// at most four times as many.
@@ -1052,6 +1045,7 @@ pub(crate) struct Swap {
     /// The HUD-less picture as FFX takes it: the swap chain's buffers' size
     /// and format, the title's picture where the presenter puts it.
     hudless_full: Option<(ID3D12Resource, (u32, u32), DXGI_FORMAT)>,
+    last_prepare: u64,
 }
 
 impl Swap {
@@ -1148,6 +1142,7 @@ impl Swap {
                 rate: None,
                 with_hudless: 0,
                 hudless_full: None,
+                last_prepare: 0,
             },
             swap_chain,
         ))
@@ -1364,22 +1359,15 @@ impl Swap {
                 );
             }
         }
-        let prepares = PREPARES.swap(0, Relaxed);
-        let stalled = STALL_RESET.swap(false, Relaxed);
-        let switched_on = crate::live::FRAMEGEN.get();
-        let on = !stalled
-            && generates(
-                switched_on,
-                state.current.is_some(),
-                if prepares > 0 { frame } else { u64::MAX },
-                prepares,
-                frame,
-            );
-        if stalled {
+        let prepared = std::mem::take(&mut *SUBMITTED_PREPARE.lock().unwrap_or_else(|e| e.into_inner()));
+        if prepared.id != 0 {
+            self.last_prepare = prepared.id;
+        }
+        let has_picture = !hudless_on() || !hudless.resource.is_null();
+        let on = prepared.can_generate(crate::live::FRAMEGEN.get(), state.current.is_some(), has_picture);
+        if prepared.reset {
             RESET.store(true, Relaxed);
         }
-        // The number of the pass that was submitted for this present.
-        let id = PREPARED_FOR.load(Relaxed);
         if on && !state.was_on {
             // History from before the pause is stale.
             RESET.store(true, Relaxed);
@@ -1395,7 +1383,7 @@ impl Swap {
             width: rect.2 as i32,
             height: rect.3 as i32,
         };
-        let mut c = configuration(display.swap_chain, context, on, id, rect);
+        let mut c = configuration(display.swap_chain, context, on, self.last_prepare, rect);
         if on {
             c.hudless = hudless;
             self.with_hudless += u32::from(!hudless.resource.is_null());
@@ -2044,15 +2032,28 @@ mod tests {
     }
 
     #[test]
-    fn a_frame_is_generated_only_after_a_prepare() {
-        assert!(generates(true, true, 41, 1, 41));
-        // Recorded ahead: counted at the present before, its own present
-        // finds its number.
-        assert!(generates(true, true, 42, 0, 42));
-        assert!(generates(true, true, 40, 1, 41)); // one since the last present
-        assert!(!generates(true, true, 40, 0, 41)); // menus: no upscaling
-        assert!(!generates(false, true, 41, 1, 41));
-        assert!(!generates(true, false, 41, 1, 41));
+    fn generation_requires_a_submitted_prepare_and_the_selected_picture() {
+        let mut prepared = SubmittedPrepare::default();
+        assert!(!prepared.can_generate(true, true, true));
+        prepared.submit(41 << 1);
+        assert!(prepared.can_generate(true, true, true));
+        assert!(!prepared.can_generate(true, true, false));
+        assert!(!prepared.can_generate(false, true, true));
+        assert!(!prepared.can_generate(true, false, true));
+        assert_eq!(std::mem::take(&mut prepared).id, 41);
+        assert!(!prepared.can_generate(true, true, true));
+    }
+
+    #[test]
+    fn a_cut_survives_other_prepares_for_the_same_present() {
+        let mut prepared = SubmittedPrepare::default();
+        prepared.submit(42 << 1 | 1);
+        prepared.submit(43 << 1);
+        assert_eq!(prepared.id, 43);
+        assert!(!prepared.can_generate(true, true, true));
+        assert!(std::mem::take(&mut prepared).reset);
+        prepared.submit(44 << 1);
+        assert!(prepared.can_generate(true, true, true));
     }
 
     #[test]

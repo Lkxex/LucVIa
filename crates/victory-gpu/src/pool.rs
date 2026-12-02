@@ -55,14 +55,27 @@ pub(crate) fn block() -> u64 {
         let budget = crate::host::host()
             .and_then(|h| h.video_memory())
             .map_or(u64::MAX, |[b, ..]| b);
-        if budget <= 12 << 30 { 16 << 20 } else { block_for(None) }
+        default_block_for_budget(budget)
     })
 }
 
-/// [`block`] for a setting in MiB: 16, 32 or 64, 32 for anything else.
+/// Automatic texture pool block size by DXGI local VRAM budget:
+/// 8 MiB on `<= 8 GiB` cards (cuts trapped sparse-block holes in half),
+/// 16 MiB on `<= 12 GiB` cards, 32 MiB on larger cards.
+fn default_block_for_budget(budget: u64) -> u64 {
+    if budget <= 8 << 30 {
+        8 << 20
+    } else if budget <= 12 << 30 {
+        16 << 20
+    } else {
+        block_for(None)
+    }
+}
+
+/// [`block`] for a setting in MiB: 4, 8, 16, 32 or 64; 32 for anything else.
 fn block_for(mb: Option<u64>) -> u64 {
     match mb {
-        Some(mb @ (16 | 32 | 64)) => mb << 20,
+        Some(mb @ (4 | 8 | 16 | 32 | 64)) => mb << 20,
         _ => 32 << 20,
     }
 }
@@ -1548,9 +1561,15 @@ mod tests {
         assert_eq!(block_for(None), 32 << 20);
         assert_eq!(block_for(Some(32)), 32 << 20);
         assert_eq!(block_for(Some(16)), 16 << 20);
+        assert_eq!(block_for(Some(8)), 8 << 20);
+        assert_eq!(block_for(Some(4)), 4 << 20);
         assert_eq!(block_for(Some(64)), 64 << 20);
         assert_eq!(block_for(Some(48)), 32 << 20);
-        assert_eq!(block_for(Some(8)), 32 << 20);
+        assert_eq!(block_for(Some(2)), 32 << 20);
+        assert_eq!(default_block_for_budget(6_500 << 20), 8 << 20);
+        assert_eq!(default_block_for_budget(8 << 30), 8 << 20);
+        assert_eq!(default_block_for_budget(11 << 30), 16 << 20);
+        assert_eq!(default_block_for_budget(16 << 30), 32 << 20);
         assert_eq!(spare_kept(BLOCK), SPARE_KEPT);
         assert_eq!(spare_kept(32 << 20), 2 * SPARE_KEPT);
         // The room kept as spares is bytes: twice the blocks of half the size.

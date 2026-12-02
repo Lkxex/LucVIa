@@ -53,8 +53,8 @@ impl Recording<'_> {
     }
 
     /// Frame generation's prepare pass `id` was recorded on the list.
-    pub(crate) fn prepared(&self, id: u64) {
-        self.0.prepared(id);
+    pub(crate) fn prepared(&self, id: u64, reset: bool) {
+        self.0.prepared(id, reset);
     }
 }
 

@@ -3464,6 +3464,17 @@ mod stale_tests {
     }
 }
 
+/// Unique system-memory mirrors kept in the loose-window table.
+pub(crate) fn loose_host_bytes() -> u64 {
+    let windows = LOOSE.read().unwrap_or_else(|e| e.into_inner());
+    windows.iter().filter(|(key, shadow)| own_key(key, shadow) && uses_host_ram(shadow))
+        .map(|(_, shadow)| shadow.len).sum()
+}
+
+fn uses_host_ram(shadow: &Shadow) -> bool {
+    !shadow.mapped && shadow.place.is_none()
+}
+
 /// Copies of windows outside buffers let go since the start, and their
 /// bytes; and how often the caches of made views were begun anew for want
 /// of memory ([`let_go_idle`]).
@@ -3670,28 +3681,18 @@ fn window_budget() -> Option<u64> {
     })
 }
 
-/// Oldest eligible copies to remove until their unique bytes fit `keep`.
-/// Entries are `(last-used moment, bytes, unique copy identity)`, already
-/// sorted oldest first; one copy standing under several keys counts once.
-fn window_victims(entries: &[(u64, u64, usize)], keep: u64) -> Vec<usize> {
-    let mut left = 0u64;
-    let mut seen = std::collections::HashSet::new();
-    for &(_, bytes, id) in entries {
-        if seen.insert(id) {
-            left = left.saturating_add(bytes);
-        }
-    }
-    let mut out = Vec::new();
-    for (i, &(_, bytes, id)) in entries.iter().enumerate() {
-        if left <= keep {
+/// Number of oldest eligible windows needed to bring live host copies down
+/// to the budget. The entries are already unique and sorted oldest first.
+fn windows_to_evict(mut excess: u64, eligible_bytes: impl Iterator<Item = u64>) -> usize {
+    let mut count = 0;
+    for bytes in eligible_bytes {
+        if excess == 0 {
             break;
         }
-        if seen.remove(&id) {
-            left = left.saturating_sub(bytes);
-            out.push(i);
-        }
+        excess = excess.saturating_sub(bytes);
+        count += 1;
     }
-    out
+    count
 }
 
 /// Kept between sweeps so one sample near a watermark does not toggle the
@@ -3767,7 +3768,9 @@ pub(crate) fn let_go_idle() {
     // looked at under its own, held by the map alone when only its keys
     // hold it, and taken out under all of them.)
     let idle = |map: &BTreeMap<(u64, u64), Arc<Shadow>>, key: &(u64, u64), s: &Arc<Shadow>| {
-        crate::host::long_ago(s.used.load(Ordering::Relaxed), idle_ms, IDLE_FRAMES) && held_by_map_alone(map, key, s)
+        (keep == u64::MAX || uses_host_ram(s))
+            && crate::host::long_ago(s.used.load(Ordering::Relaxed), idle_ms, IDLE_FRAMES)
+            && held_by_map_alone(map, key, s)
     };
     {
         let map = LOOSE.read().unwrap_or_else(|e| e.into_inner());
@@ -3782,33 +3785,31 @@ pub(crate) fn let_go_idle() {
         if map.is_empty() {
             return;
         }
-        let mut eligible: Vec<(u64, (u64, u64), usize, u64)> = map
+        let mut eligible: Vec<(u64, (u64, u64), u64)> = map
             .iter()
             .filter(|(key, s)| idle(&map, key, s))
             .map(|(&key, s)| {
-                (s.used.load(Ordering::Relaxed), key, Arc::as_ptr(s) as usize, s.len)
+                (s.used.load(Ordering::Relaxed), key, s.len)
             })
             .collect();
-        eligible.sort_unstable_by_key(|&(used, _, _, _)| used);
+        eligible.sort_unstable_by_key(|&(used, _, _)| used);
         if ruled {
             eligible.truncate(WINDOWS_A_TURN);
         }
-        let victims = if keep == u64::MAX {
-            (0..eligible.len()).collect()
-        } else {
-            let entries: Vec<(u64, u64, usize)> = eligible
-                .iter()
-                .map(|&(used, _, id, len)| (used, len, id))
-                .collect();
-            window_victims(&entries, keep)
-        };
-        if !victims.is_empty() {
+        if keep != u64::MAX {
+            let live: u64 = map.iter()
+                .filter(|(key, shadow)| own_key(key, shadow) && uses_host_ram(shadow))
+                .map(|(_, shadow)| shadow.len)
+                .sum();
+            let excess = live.saturating_sub(keep);
+            eligible.truncate(windows_to_evict(excess, eligible.iter().map(|&(_, _, bytes)| bytes)));
+        }
+        if !eligible.is_empty() {
             LOOSE_CHANGED.fetch_add(1, Ordering::SeqCst);
             LOOSE_GONE.fetch_add(1, Ordering::SeqCst);
         }
-        let mut gone = Vec::with_capacity(victims.len());
-        for i in victims {
-            let key = eligible[i].1;
+        let mut gone = Vec::with_capacity(eligible.len());
+        for (_, key, _) in eligible {
             let keys = match map.get(&key) {
                 Some(shadow) if window_reuse() => keys_of(&map, shadow),
                 Some(_) => vec![key],
@@ -7225,22 +7226,18 @@ fn lookup_slow(address: u64, len: u64, any: bool) -> Option<Arc<Shadow>> {
 /// [`window`] cuts the windows of asks that give a length on a finer grid.
 const WINDOW: u64 = 4 << 20;
 
-/// The grid the windows of asks with a length are cut on, in bytes: 4 MiB
-/// unless `VICTORY_WINDOW_KB` names a smaller power of two (64 at least).
-/// A window is the PC's memory, all of it, however little of it is read:
-/// 803 windows held 3.3 GB in run 60's gameplay, and all that was ever
-/// asked for in them lay within 1.6 GB. On a grid of 1 MiB or 256 KiB a
-/// window ends nearer to what is read. An ask without a length keeps the
-/// 4 MiB grid whatever is set: a root view reads from its address to its
-/// window's end, and mesh streams bound that way reach megabytes.
-/// shortcut: the default stays 4 MiB until a run with the memory line's
-/// window counts has shown what the finer grids give; the same memory
-/// asked for with different ranges then lies in more than one window.
+/// The grid for bounded requests. On a 16 GiB host with memory residency
+/// management enabled, smaller windows avoid allocating a 4 MiB block
+/// for one small view. The grid is fixed for the session so the same
+/// request keeps finding the same copy. Root addresses keep the 4 MiB
+/// grid, since a shader can reach the rest of the cell.
 fn window() -> u64 {
     static GRID: std::sync::OnceLock<u64> = std::sync::OnceLock::new();
     *GRID.get_or_init(|| {
         let kb = std::env::var("VICTORY_WINDOW_KB").ok().and_then(|v| v.trim().parse::<u64>().ok());
-        grid(kb)
+        let compact = crate::residency::on()
+            && crate::host::ram_sample().is_some_and(|(_, _, _, _, total, _)| total <= 16 << 30);
+        window_grid(kb, compact)
     })
 }
 
@@ -7251,6 +7248,10 @@ fn grid(kb: Option<u64>) -> u64 {
         Some(kb) if kb.is_power_of_two() && (64..=4096).contains(&kb) => kb << 10,
         _ => WINDOW,
     }
+}
+
+fn window_grid(kb: Option<u64>, compact: bool) -> u64 {
+    grid(kb.or(compact.then_some(1024)))
 }
 
 /// The window (start, bytes) of title memory for an ask of `[address,
@@ -7374,6 +7375,13 @@ pub(crate) fn small_buffer_in(address: u64, len: u64, most: u64) -> bool {
 /// last taken, and only dwords that changed since go up.
 /// Shared card-memory cap and usage for [`by_address`] and [`by_address_in`].
 fn by_address_budget(host: &crate::host::Host, len: u64) -> Option<&'static AtomicU64> {
+    // When the ray-tracing BVH builder is off on <= 10 GiB VRAM cards, keep
+    // by-address arenas in PC shared memory instead of locking 80+ MB of GDDR6.
+    if !crate::pipeline::builder_runs()
+        && host.video_memory().is_some_and(|[budget, ..]| budget <= 10 << 30)
+    {
+        return None;
+    }
     static MOST: std::sync::OnceLock<u64> = std::sync::OnceLock::new();
     static USED: AtomicU64 = AtomicU64::new(0);
     let most = *MOST.get_or_init(|| {
@@ -7647,6 +7655,10 @@ fn loose_held(address: u64, end: u64, len: u64, any: bool, at: Option<(u64, u64)
     Some(shadow)
 }
 
+/// Serializes allocation of the same window without holding the lookup
+/// table across the driver call. Unrelated windows generally use other locks.
+static WINDOW_BUILDING: [Mutex<()>; 64] = [const { Mutex::new(()) }; 64];
+
 fn loose(address: u64, end: u64, unsized_ask: bool, any: bool) -> Option<Arc<Shadow>> {
     let (cell, _) = window_of(address, end, WINDOW);
     let named = window_of(address, end, if unsized_ask { WINDOW } else { window() });
@@ -7704,10 +7716,17 @@ fn loose(address: u64, end: u64, unsized_ask: bool, any: bool) -> Option<Arc<Sha
             return Some(shadow);
         }
     }
-    // Build the host buffer OUTSIDE `LOOSE.write()` so D3D12 resource creation
-    // and residency waits (1-3 ms) never block concurrent list translation
-    // threads looking up existing windows. If another thread races to insert
-    // the same window first, our unused `Shadow` drops cleanly outside the lock.
+    // Another recorder may already be building this window outside the map.
+    let bucket = ((start >> 16) ^ (start >> 22) ^ (len >> 16)) as usize % WINDOW_BUILDING.len();
+    let _building = WINDOW_BUILDING[bucket].lock().unwrap_or_else(|e| e.into_inner());
+    {
+        let map = LOOSE.read().unwrap_or_else(|e| e.into_inner());
+        if let Some(shadow) = map.get(&choose(&map)) {
+            note(shadow);
+            return Some(shadow.clone());
+        }
+    }
+    // The card allocation and residency wait run without the lookup-table lock.
     let again = RULED_COUNTS[0].load(Ordering::Relaxed) > 0
         && RULED.lock().unwrap_or_else(|e| e.into_inner()).made((start, len), crate::host::now_ms());
     let began = again.then(std::time::Instant::now);
@@ -7903,27 +7922,30 @@ pub(crate) fn exact_line(frames: f64) {
 mod window_tests {
     use super::{
         WINDOW, cover, default_card_limits_mb, grid, holder, longest_tail, resolve_card_limits,
-        tail_of, trimmed, window_of, window_victims,
+        tail_of, trimmed, window_grid, window_of, windows_to_evict,
     };
 
     #[test]
-    fn window_budget_evicts_oldest_only_until_it_fits() {
-        const M: u64 = 1 << 20;
-        // Oldest first: 10, 20 and 30 MiB. Keeping 50 MiB must free only the
-        // oldest copy (60 MiB left before, 50 MiB after).
-        let entries = [(1u64, 10 * M, 1usize), (2, 20 * M, 2), (3, 30 * M, 3)];
-        assert_eq!(window_victims(&entries, 50 * M), vec![0]);
-        // A tighter cap takes the newest as well.
-        assert_eq!(window_victims(&entries, 20 * M), vec![0, 1, 2]);
+    fn bounded_views_on_a_small_host_use_compact_windows() {
+        let start = 0x1234_0000;
+        let end = start + 0x4000;
+        let legacy = window_of(start, end, window_grid(None, false));
+        let compact = window_of(start, end, window_grid(None, true));
+        assert_eq!(legacy.1, 4 << 20);
+        assert_eq!(compact.1, 1 << 20);
+        assert!(compact.0 <= start && compact.0 + compact.1 >= end);
+        assert_eq!(window_grid(Some(4096), true), WINDOW);
     }
 
     #[test]
-    fn window_budget_counts_one_copy_under_several_keys_once() {
+    fn window_budget_counts_busy_windows_without_evicting_them() {
         const M: u64 = 1 << 20;
-        // The first two entries are one copy; 50 MiB is live, not 80.
-        // Without dedupe both would be picked to reach a 40 MiB cap.
-        let entries = [(1u64, 30 * M, 7usize), (2, 30 * M, 7), (3, 20 * M, 8)];
-        assert_eq!(window_victims(&entries, 40 * M), vec![0]);
+        let eligible = [10 * M, 20 * M, 30 * M];
+        let live = 60 * M + 90 * M; // eligible plus windows still in use
+        assert_eq!(windows_to_evict(live - 140 * M, eligible.into_iter()), 1);
+        assert_eq!(windows_to_evict(live - 95 * M, eligible.into_iter()), 3);
+        assert_eq!(windows_to_evict(live - 75 * M, eligible.into_iter()), 3);
+        assert_eq!(windows_to_evict(0, eligible.into_iter()), 0);
     }
 
     #[test]

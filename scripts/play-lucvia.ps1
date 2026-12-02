@@ -8,6 +8,7 @@
       - blackbebec D3D12 sparse tiled loose shadow windows (VICTORY_WINDOWS_SPARSE)
       - RDNA2-safe MESH_LAUNCH, CARD_STEPS_JOIN=4096, RCAS sharpening, EARLY_DEPTH=0
       - Optional PC AMD FSR 3.1.6 HUDLess 2x Frame Generation (-FrameGen)
+      - Prepare used pipelines and report cache coverage without starting the title (-PrepareOnly)
 #>
 [CmdletBinding()]
 param(
@@ -22,6 +23,7 @@ param(
     [switch]$NoSparse,
     [switch]$NoMeshLaunch,
     [switch]$DebugBuild,
+    [switch]$PrepareOnly,
     [switch]$DryRun
 )
 
@@ -42,7 +44,10 @@ if (-not (Test-Path -LiteralPath $Exe)) {
 $CacheDir = Join-Path $DataDir "cache"
 $LogDir   = Join-Path $DataDir "logs"
 $SaveDir  = Join-Path $DataDir "saves"
-New-Item -ItemType Directory -Force -Path $DataDir, $CacheDir, $LogDir, $SaveDir | Out-Null
+New-Item -ItemType Directory -Force -Path $DataDir, $CacheDir, $LogDir | Out-Null
+if (-not $PrepareOnly) {
+    New-Item -ItemType Directory -Force -Path $SaveDir | Out-Null
+}
 
 $Stamp = Get-Date -Format "yyyyMMdd-HHmmss"
 $LogFile = Join-Path $LogDir "lucvia-v7-$Stamp.log"
@@ -106,18 +111,19 @@ $EnvMap = [ordered]@{
     VICTORY_SOFT_TITLE_MAPS        = "2"
     VICTORY_SOFT_WRITE_PAGES       = "1"
     VICTORY_THIN                   = "1"
-    VICTORY_THIN_THREADS           = "10"
+    VICTORY_THIN_THREADS           = "8"
     VICTORY_JOIN_PARTS             = "8"
     VICTORY_UPLOAD_AHEAD           = "1"
     VICTORY_MAP_THREADS            = "1"
     VICTORY_TITLE_PRIORITIES       = "0"
     VICTORY_AMBIENT                = "0.8"
-    VICTORY_TABLE_TEMPLATES        = "0"
+    VICTORY_TABLE_TEMPLATES        = "1"
     VICTORY_DSTORAGE_PRIORITY      = "below"
     VICTORY_PIPELINE_BOOK          = "1"
+    VICTORY_PIPELINE_WORKERS       = "4"
     VICTORY_PIPELINE_WAIT_MS       = "0"
-    VICTORY_SCREEN_WAIT_MS         = "15"
-    # Memory & copy-back elimination (16 GB RAM + 8 GB VRAM safe)
+    VICTORY_SCREEN_WAIT_MS         = "8"
+    # Memory, low-VRAM texture streaming & copy-back elimination (16 GB RAM + 8 GB VRAM)
     VICTORY_WC_NO_BACK             = "1"
     VICTORY_WC_SUBRANGE_NO_BACK    = "1"
     VICTORY_WC_NO_BACK_MIN_KB      = "1024"
@@ -128,8 +134,16 @@ $EnvMap = [ordered]@{
     VICTORY_FILE_PHYSICAL          = "0"
     VICTORY_WATCH_LARGE_XMEM       = "1"
     VICTORY_RESIDENCY              = "1"
-    VICTORY_POOL_BLOCK_MB          = "16"
+    VICTORY_POOL_BLOCK_MB          = "8"
+    VICTORY_VRAM_TARGET_PERCENT    = "82"
+    VICTORY_TEXTURE_ROOM_PERCENT   = "92"
     VICTORY_TEXTURE_MAX            = "512"
+    VICTORY_FULL_SMALL_KB          = "256"
+    VICTORY_TEXTURE_LOOK_MS        = "300"
+    VICTORY_WHOLE_LEVELS_MS        = "60"
+    VICTORY_TEXTURES_LAND_US       = "150"
+    VICTORY_TEXTURE_STAGE_MB       = "128"
+    VICTORY_TEXTURE_STAGE_MS       = "150"
     VICTORY_TEXTURE_TURNS          = "1"
     VICTORY_TEXTURES_IN_PC         = "1"
     VICTORY_RAW_VIEW_CLAMP         = "1"
@@ -185,6 +199,15 @@ Write-Host "Log    : $LogFile"
 if ($DryRun) {
     Write-Host "[DryRun] Environment configured; skipping launch." -ForegroundColor Yellow
     return
+}
+
+if ($PrepareOnly) {
+    & $VictoryExe warm --used --jobs 2
+    if ($LASTEXITCODE -ne 0) {
+        exit $LASTEXITCODE
+    }
+    & $VictoryExe warm --check
+    exit $LASTEXITCODE
 }
 
 & $VictoryExe run $Exe --execute --console $Console

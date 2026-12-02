@@ -1672,7 +1672,7 @@ pub(crate) struct HostList {
     /// It copies the picture before the title's UI composite
     /// (`crate::framegen`).
     hudless: std::sync::atomic::AtomicBool,
-    /// Frame generation's prepare pass on it (0: none).
+    /// Frame generation's prepare ID and reset bit (0: none).
     prepared: std::sync::atomic::AtomicU64,
     /// R2 submission-time preparation attached when this list is submitted
     /// (`prep`): carries pre-folded `ListFront`, early ask, early textures/fills,
@@ -7620,8 +7620,8 @@ impl HostList {
     }
 
     /// Frame generation's prepare pass `id` is on the list.
-    pub(crate) fn prepared(&self, id: u64) {
-        self.prepared.store(id, Ordering::Release);
+    pub(crate) fn prepared(&self, id: u64, reset: bool) {
+        self.prepared.store(id << 1 | u64::from(reset), Ordering::Release);
     }
 
     /// Stable identity of this host list across moves into `Detached` (R2).
@@ -11380,7 +11380,7 @@ impl Meter {
                          the draws that read them through tables, {} writes of tables' slots (due some frames later), {} slots taken out \
                          as read through a table, {parts} uploads of textures not all mapped ({tails} of them without their first page), \
                          {same} looks that found no more mapped; {} slots made stale by a newer view of other memory there, \
-                         {} ranges of memory mapped, unmapped or written under texture views ({} dropped), {} slots made due by them, \
+                         {} ranges of memory mapped, unmapped or written under texture views ({} old history entries evicted), {} slots made due by them, \
                          {} made slots found unmapped and made null",
                         crate::draw::HEAP_TEXTURES_TABLED.load(Ordering::Relaxed),
                         crate::descriptor::host::TABLED_WRITES[0].load(Ordering::Relaxed),

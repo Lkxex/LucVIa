@@ -136,6 +136,23 @@ pub(crate) fn refresh() {
     }
     let Some(status) = memory_status() else { return };
     let (physical, commit) = (status.ullAvailPhys, status.ullAvailPageFile);
+    static NEXT_MEMORY_LOG: AtomicU64 = AtomicU64::new(0);
+    let now = crate::host::coarse_ms();
+    let next = NEXT_MEMORY_LOG.load(Ordering::Relaxed);
+    if now >= next
+        && NEXT_MEMORY_LOG.compare_exchange(next, now + 5000, Ordering::Relaxed, Ordering::Relaxed).is_ok()
+        && let Some((working, private, ..)) = crate::host::ram_sample()
+    {
+        tracing::info!(
+            working_set_mib = working >> 20,
+            private_commit_mib = private >> 20,
+            physical_free_mib = physical >> 20,
+            available_commit_mib = commit >> 20,
+            loose_mirror_mib = crate::shadow::loose_host_bytes() >> 20,
+            texture_staging_mib = crate::texture::live_staging_bytes() >> 20,
+            "host memory usage"
+        );
+    }
     let non_local_free = crate::host::host()
         .and_then(|h| h.video_memory())
         .map_or(u64::MAX, |[_, _, sb, su]| sb.saturating_sub(su));

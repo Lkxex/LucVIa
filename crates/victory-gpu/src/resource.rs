@@ -1348,7 +1348,7 @@ fn over_cap(desc: &ResourceDesc) -> u32 {
     if set == Some(0) {
         return 0;
     }
-    let max = set.unwrap_or_else(|| pressure_side_now(video_memory_percent()));
+    let max = effective_texture_max(set, pressure_side_now(video_memory_percent()));
     let mut skip = 0u32;
     while (desc.width >> skip) > max || (u64::from(desc.height) >> skip) > max {
         if skip + 1 >= u32::from(desc.mip_levels) {
@@ -1357,6 +1357,17 @@ fn over_cap(desc: &ResourceDesc) -> u32 {
         skip += 1;
     }
     skip
+}
+
+/// Combines an explicit `VICTORY_TEXTURE_MAX` ceiling with the dynamic VRAM
+/// pressure side (`pressure_side_now`) so low-VRAM cards still gracefully step
+/// down to 256 px under pressure instead of staying stuck above the eviction line.
+#[cfg(any(windows, test))]
+fn effective_texture_max(explicit: Option<u64>, pressure: u64) -> u64 {
+    match explicit {
+        Some(cap) => cap.min(pressure),
+        None => pressure,
+    }
 }
 
 /// [`pressure_side`] at `percent` of the budget in use with the lines as
@@ -2747,11 +2758,15 @@ fn repack_sparse(budget: u64, used: u64, sparse_holes: u64, block: u64) {
     static LAST: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
     let now = crate::host::now_ms();
     let last = LAST.load(Relaxed);
+    let low_vram = budget > 0 && budget <= 8 << 30;
+    let cooldown_ms = if low_vram { 300 } else { 500 };
+    let trigger_pct = if low_vram { 76u128 } else { 80u128 };
+    let min_hole_blocks = if low_vram { 3 } else { 4 };
     if !crate::vram::repack_on()
         || block == 0
-        || now < last + 500
-        || u128::from(used) * 100 < u128::from(budget) * 80
-        || sparse_holes < 4 * block
+        || now < last + cooldown_ms
+        || u128::from(used) * 100 < u128::from(budget) * trigger_pct
+        || sparse_holes < min_hole_blocks * block
         || LAST.compare_exchange(last, now, Relaxed, Relaxed).is_err()
     {
         return;
@@ -3292,8 +3307,17 @@ pub(crate) fn let_go_idle() {
     let from = if part == PART { FROM.load(Relaxed) } else { 0 };
     let mut looked = 0;
     let began = std::time::Instant::now();
+    // Cap a single sweep pass at 8 ms once it has made progress so texture
+    // eviction never stalls the submitting thread for 50-85 ms on low VRAM.
+    const SWEEP_TIME_BUDGET_US: u128 = 8_000;
     let mut look = |at: usize, gives: Option<u64>| {
         if given >= most {
+            return false;
+        }
+        if looked & 63 == 63
+            && (given > 0 || looked >= 4096)
+            && began.elapsed().as_micros() >= SWEEP_TIME_BUDGET_US
+        {
             return false;
         }
         looked += 1;
@@ -4964,6 +4988,15 @@ mod tests {
         assert_eq!(pressure_side(91, None, 90), 1024);
         assert_eq!(pressure_side(92, None, 90), 512);
         assert_eq!(pressure_side(97, None, 90), 256);
+    }
+
+    #[test]
+    fn explicit_texture_cap_still_respects_vram_pressure() {
+        assert_eq!(effective_texture_max(Some(512), 1024), 512);
+        assert_eq!(effective_texture_max(Some(512), 512), 512);
+        assert_eq!(effective_texture_max(Some(512), 256), 256);
+        assert_eq!(effective_texture_max(None, 1024), 1024);
+        assert_eq!(effective_texture_max(None, 256), 256);
     }
 
     #[test]
