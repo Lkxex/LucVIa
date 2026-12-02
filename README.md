@@ -40,6 +40,14 @@ LucVIa v7 rebases onto the modern lock-free `ReVIctory` core (`vram.rs`, `soft.r
 
 ---
 
+## Prologue benchmark
+
+| Build | Hardware | Profile | Displayed frame rate |
+| --- | --- | --- | --- |
+| LucVIa v7 | Radeon RX 6600 8 GB, Ryzen 5 5600, 16 GB DDR4, Windows 11 | Series S, AMD FSR 3.1.6 upscaling from 720p to 1080p, HUD-less 2x Frame Generation | **Approximately 25–30 FPS** |
+
+The range is a project-reported observation in parts of the prologue with Frame Generation on. It includes generated frames. Base FPS, frame-time percentiles, and sustained performance across the entire prologue were not measured for this observation. Scene-transition stalls and texture pop-in are still under investigation.
+
 ## Quick Start (Windows 11 + AMD RDNA2)
 
 ### Prerequisites
