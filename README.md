@@ -5,9 +5,13 @@
 <h1 align="center">LucVIa v7</h1>
 
 <p align="center">
-  <strong>AMD RDNA2 &amp; 8 GB VRAM / 16 GB RAM Unified Compatibility Runtime</strong><br/>
-  Built on <code>ReVIctory</code> + <code>mandy</code> + <code>blackbebec</code> + <code>VIctory-xmem</code> + <code>RAZDA4A-XEN</code> + LucVIa RDNA2 engineering.
+  <strong>Open-source Xbox Series S to Windows D3D12 compatibility layer for AMD RDNA2</strong><br/>
+  Focused on Radeon RX 6600 8 GB, 16 GB system RAM, and AMD FSR 3.1.6.
 </p>
+
+**Prologue result.** Approximately **25–30 displayed FPS** in parts of the prologue on an RX 6600 and Ryzen 5 5600 with Frame Generation enabled. This is a project-reported observation and includes generated frames.
+
+[Prologue benchmark](#prologue-benchmark) · [Build and launch](#quick-start-windows-11--amd-rdna2) · [Asset policy](docs/asset-policy.md)
 
 ---
 
