@@ -687,6 +687,7 @@ fn sweep() {
     crate::commit::sample();
     crate::commit::valve(|| {
         trim_spare_chunks_to(0);
+        trim_list_uploads();
         trim_batch_buffers();
         preludes::trim(FINISHED.load(Ordering::Acquire));
     });
@@ -2349,11 +2350,12 @@ const SCRATCH_FIRST: u64 = 256 << 10;
 /// The most bytes of chunks kept while no list holds them.
 const SPARE_MOST: u64 = 128 << 20;
 /// Warm floor kept across pressured sweeps on 16 GiB hosts so active frame
-/// scratch chunks are reused instead of re-allocated with MakeResident stalls.
-const SPARE_WARM_PRESSURED: u64 = 192 << 20;
+/// scratch chunks (~200-230 MiB peak) stay reused instead of triggering
+/// thousands of per-second MakeResident stalls.
+const SPARE_WARM_PRESSURED: u64 = 256 << 20;
 /// Cap kept on <= 32 GiB hosts or under commit::low() while commit is not
-/// critically pressed: covers the ~153-191 MiB active frame working set.
-const SPARE_LIMITED: u64 = 256 << 20;
+/// critically pressed: covers the ~200-230 MiB active frame working set.
+const SPARE_LIMITED: u64 = 320 << 20;
 /// The same with [`keep_freed`].
 const SPARE_KEPT: u64 = 1 << 30;
 
@@ -2413,6 +2415,63 @@ impl<T> Spare<T> {
 
 /// Scratch chunks no list holds.
 static SPARE: Mutex<Spare<Chunk>> = Mutex::new(Spare::new());
+
+/// Pooled per-list upload/shared buffers (`HostList::upload`, <= 4 MiB) kept
+/// after a list's GPU work finishes so small streamed uploads reuse buffers
+/// instead of calling `CreateCommittedResource` + `MakeResident` thousands of times.
+static SPARE_LIST_UPLOADS: Mutex<Spare<Chunk>> = Mutex::new(Spare::new());
+const LIST_UPLOAD_POOL_MAX_ITEM: u64 = 4 << 20;
+const LIST_UPLOAD_POOL_CAP: u64 = 32 << 20;
+
+fn take_list_upload(host: &Host, size: u64) -> Option<(ID3D12Resource, *mut u8, u64, bool)> {
+    let pooled_size = if size <= LIST_UPLOAD_POOL_MAX_ITEM {
+        Some(size.max(64 << 10).next_power_of_two())
+    } else {
+        None
+    };
+    if let Some(bucket) = pooled_size
+        && let Some(chunk) = SPARE_LIST_UPLOADS.lock().unwrap_or_else(|e| e.into_inner()).take(bucket)
+    {
+        return Some((chunk.buffer, chunk.data as *mut u8, bucket, true));
+    }
+    let alloc = pooled_size.unwrap_or(size);
+    let (buffer, data) = if card_steps::stage() > 1 { host.later_shared_buffer(alloc)? } else { host.upload_buffer(alloc)? };
+    name(&buffer, || format!("list upload {alloc:#x}"));
+    Some((buffer, data, alloc, pooled_size.is_some()))
+}
+
+fn give_list_uploads(uploads: &mut Vec<(ID3D12Resource, u64, usize, bool)>) {
+    if uploads.is_empty() {
+        return;
+    }
+    let mut freed = Vec::new();
+    {
+        let mut spare = SPARE_LIST_UPLOADS.lock().unwrap_or_else(|e| e.into_inner());
+        let cap = if crate::commit::pressed() { 0 } else { LIST_UPLOAD_POOL_CAP };
+        for (buffer, size, data, poolable) in uploads.drain(..) {
+            if poolable && cap > 0 && size <= LIST_UPLOAD_POOL_MAX_ITEM {
+                if let Some(chunk) = spare.give(Chunk { buffer, data }, size, cap) {
+                    freed.push(chunk);
+                }
+            } else {
+                freed.push(Chunk { buffer, data });
+            }
+        }
+    }
+    drop(freed);
+}
+
+fn trim_list_uploads() {
+    let freed: Vec<(Chunk, u64)> = {
+        let mut spare = SPARE_LIST_UPLOADS.lock().unwrap_or_else(|e| e.into_inner());
+        if spare.kept.is_empty() {
+            return;
+        }
+        spare.bytes = 0;
+        std::mem::take(&mut spare.kept)
+    };
+    drop(freed);
+}
 
 /// A scratch chunk of `size` bytes: one kept ([`SPARE`]) or a new one.
 fn take_chunk(host: &Host, size: u64) -> Option<Chunk> {
@@ -2789,7 +2848,8 @@ enum Step {
 struct Deferred {
     /// Destination, source, bytes.
     copies: Vec<Step>,
-    uploads: Vec<ID3D12Resource>,
+    /// `(buffer, size, mapped_ptr, poolable)` held until the list finishes on the GPU.
+    uploads: Vec<(ID3D12Resource, u64, usize, bool)>,
     /// The bytes of `uploads` (counted in [`ALIVE`] while they are held).
     upload_bytes: u64,
     /// Host objects the list's commands name (pipelines, root signatures,
@@ -2849,10 +2909,14 @@ impl Deferred {
     /// Holds `buffer` (`size` bytes of upload memory) until the list is
     /// reset.
     fn hold_upload(&mut self, buffer: ID3D12Resource, size: u64) {
+        self.hold_upload_mapped(buffer, size, 0, false);
+    }
+
+    fn hold_upload_mapped(&mut self, buffer: ID3D12Resource, size: u64, data: usize, poolable: bool) {
         ALIVE[6].fetch_add(1, Ordering::Relaxed);
         ALIVE[7].fetch_add(size, Ordering::Relaxed);
         self.upload_bytes += size;
-        self.uploads.push(buffer);
+        self.uploads.push((buffer, size, data, poolable));
     }
 
     /// The steps recorded last write title memory: what was brought up to
@@ -2874,7 +2938,7 @@ impl Deferred {
         if self.copies.capacity() > CAP_MOST {
             self.copies.shrink_to(CAP_MOST);
         }
-        self.uploads.clear();
+        give_list_uploads(&mut self.uploads);
         if self.uploads.capacity() > CAP_MOST {
             self.uploads.shrink_to(CAP_MOST);
         }
@@ -2926,6 +2990,7 @@ impl Drop for Deferred {
     fn drop(&mut self) {
         ALIVE[6].fetch_sub(self.uploads.len() as u64, Ordering::Relaxed);
         ALIVE[7].fetch_sub(self.upload_bytes, Ordering::Relaxed);
+        give_list_uploads(&mut self.uploads);
     }
 }
 
@@ -8567,16 +8632,10 @@ impl HostList {
     }
 
     /// A mapped upload buffer of `size` bytes, alive until the list is
-    /// reset.
-    ///
-    /// shortcut: one buffer per copy; pool them once uploads are frequent.
+    /// reset (pooled up to 4 MiB to avoid per-copy `MakeResident` stalls).
     pub(crate) fn upload(&self, host: &Host, size: u64) -> Option<(ID3D12Resource, *mut u8)> {
-        // With [`card_steps`] the card may be the one that fills it. Only
-        // this list (sent after it is made) names it: no wait for its mapping
-        // (each streamed texture copy waited for one).
-        let (buffer, data) = if card_steps::stage() > 1 { host.later_shared_buffer(size)? } else { host.upload_buffer(size)? };
-        name(&buffer, || format!("list upload {size:#x}"));
-        self.deferred().hold_upload(buffer.clone(), size);
+        let (buffer, data, alloc, poolable) = take_list_upload(host, size)?;
+        self.deferred().hold_upload_mapped(buffer.clone(), alloc, data as usize, poolable);
         Some((buffer, data))
     }
 

@@ -2505,6 +2505,24 @@ impl TextureQueue {
         c
     }
 
+    /// Copies compact scheduling metadata out of this shard so [`scan_snapshot`]
+    /// can build `Due` and census counts without holding the shard mutex
+    /// (`VICTORY_QUEUE_SNAPSHOT=1`, ported from foxhound `e10d6b45`).
+    fn snapshot_into(&self, out: &mut Vec<QueueSnap>) {
+        out.reserve(self.slots.len());
+        for (&index, w) in &self.slots {
+            out.push(QueueSnap {
+                due: w.due,
+                written: w.written,
+                write: w.write,
+                index,
+                flags: u8::from(w.mapped > 0)
+                    | (u8::from(w.looks > 0 && w.checked.2 == 0) << 1)
+                    | (u8::from(w.looks == 0 && w.mapped == 0) << 2),
+            });
+        }
+    }
+
     /// For the frame line: slots in the queue; of them due at `frame`;
     /// waiting for their memory (looked at, never uploaded); uploaded in
     /// part; and the frames the oldest due one has waited since its write.
@@ -2513,6 +2531,42 @@ impl TextureQueue {
         let mut unused = Due::default();
         self.due_and_census(frame, false, &mut unused)
     }
+}
+
+#[derive(Clone, Copy)]
+struct QueueSnap {
+    due: u64,
+    written: u64,
+    write: u64,
+    index: u32,
+    /// Bit 0: `mapped > 0`, Bit 1: `looks > 0 && checked.2 == 0`, Bit 2: `looks == 0 && mapped == 0`.
+    flags: u8,
+}
+
+/// Whether texture passes scan a compact copy of queued entries without holding
+/// shard locks (`VICTORY_QUEUE_SNAPSHOT=1`; off by default).
+fn queue_snapshot() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var_os("VICTORY_QUEUE_SNAPSHOT").is_some_and(|v| v == "1"))
+}
+
+fn scan_snapshot(entries: &[QueueSnap], frame: u64, collect_due: bool, due: &mut Due) -> [u64; 5] {
+    let mut c = [entries.len() as u64, 0, 0, 0, 0];
+    for e in entries {
+        if e.flags & 1 != 0 {
+            c[3] += 1;
+        } else if e.flags & 2 != 0 {
+            c[2] += 1;
+        }
+        if e.due <= frame {
+            c[1] += 1;
+            c[4] = c[4].max(frame.saturating_sub(e.written));
+            if collect_due {
+                due[usize::from(e.flags & 4 != 0)].push((e.written, e.index, e.write));
+            }
+        }
+    }
+    c
 }
 
 /// A heap's queue of textures picked by index, in shards by slot, each
@@ -2575,6 +2629,17 @@ impl TextureShards {
     /// census of all ([`TextureQueue::census`]).
     fn due(&self, frame: u64, max: usize) -> (Vec<(u32, u64)>, [u64; 5]) {
         let mut due = Due::default();
+        if queue_snapshot() {
+            thread_local! {
+                static SNAP: std::cell::RefCell<Vec<QueueSnap>> = const { std::cell::RefCell::new(Vec::new()) };
+            }
+            let census = SNAP.with_borrow_mut(|snap| {
+                snap.clear();
+                self.each(|textures| textures.snapshot_into(snap));
+                scan_snapshot(snap, frame, max != 0, &mut due)
+            });
+            return (TextureQueue::in_order(due, max), census);
+        }
         let mut census = [0u64; 5];
         self.each(|textures| {
             let c = textures.due_and_census(frame, max != 0, &mut due);
@@ -10753,4 +10818,32 @@ fn bump(counter: &std::sync::atomic::AtomicU64, which: usize) {
         }
         b.set(all);
     });
+}
+
+#[cfg(test)]
+mod queue_snapshot_tests {
+    use super::*;
+
+    #[test]
+    fn snapshot_scan_matches_locked_due_and_census() {
+        let queued = std::sync::Arc::new(Queued::new(64));
+        let writes = std::sync::Arc::<std::sync::atomic::AtomicU64>::default();
+        let mut q = TextureQueue { queued, writes, ..Default::default() };
+        q.changed(1, 1, 1);
+        q.changed(2, 2, 2);
+        q.later(2, 2, 2, 16);
+        q.changed(3, 3, 3);
+        q.partly(3, 3, 4, 4096);
+        q.changed(4, 5, 5);
+        for frame in [0, 2, 4, 10] {
+            let mut due_locked = Due::default();
+            let c_locked = q.due_and_census(frame, true, &mut due_locked);
+            let mut snap = Vec::new();
+            q.snapshot_into(&mut snap);
+            let mut due_snap = Due::default();
+            let c_snap = scan_snapshot(&snap, frame, true, &mut due_snap);
+            assert_eq!(c_locked, c_snap, "census at frame {frame}");
+            assert_eq!(TextureQueue::in_order(due_locked, 16), TextureQueue::in_order(due_snap, 16), "order at frame {frame}");
+        }
+    }
 }
