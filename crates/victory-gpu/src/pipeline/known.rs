@@ -616,11 +616,28 @@ fn preload_used(dir: &Path) {
     if wanted.is_empty() {
         return;
     }
+    let fp = fingerprint();
+    let kept_prefix = format!("{fp}/kept");
+    // Only proactively preload pipelines already verified in `warm-done.txt`
+    // for this driver+translator fingerprint: untested newly discovered keys
+    // stay on `make.rs` workers under `guard_start()` so a driver compiler
+    // crash (`amdxc64.dll 0xC0000005`) can never bring down startup preload.
+    let verified: HashSet<String> = std::fs::read_to_string(dir.join("warm-done.txt"))
+        .unwrap_or_default()
+        .lines()
+        .filter_map(|line| {
+            let (tag, key) = line.split_once(' ')?;
+            (tag == kept_prefix || tag == fp).then(|| key.to_owned())
+        })
+        .collect();
+    if verified.is_empty() {
+        return;
+    }
     let bad: HashSet<String> = if bad_list_disabled() {
         HashSet::new()
     } else {
         std::fs::read_to_string(dir.join(WARM_BAD_FILE))
-            .map(|text| parse_bad_keys(&text, &fingerprint()))
+            .map(|text| parse_bad_keys(&text, &fp))
             .unwrap_or_default()
     };
     let mut places = HashMap::new();
@@ -635,7 +652,7 @@ fn preload_used(dir: &Path) {
     walk_pipelines(dir, |_, bytes| {
         let Some(id) = bytes.get(..16) else { return };
         let key: String = id.iter().map(|b| format!("{b:02x}")).collect();
-        if wanted.contains(&key) && !bad.contains(&key) && seen.insert(key.clone()) {
+        if wanted.contains(&key) && verified.contains(&key) && !bad.contains(&key) && seen.insert(key.clone()) {
             let slow = super::library::slow(&key);
             items.push((key, bytes.to_vec(), slow));
         }
