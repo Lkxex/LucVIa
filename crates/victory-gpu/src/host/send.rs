@@ -229,6 +229,62 @@ pub(super) struct Own {
     used: u64,
 }
 
+/// Streams `len` bytes from `src` to Write-Combined PCIe BAR memory `dst`
+/// (`D3D12_HEAP_TYPE_GPU_UPLOAD`) using 4x-unrolled AVX2 non-temporal stores
+/// (`_mm256_stream_si256`, 128 B/iter = two full 64 B WC lines) to saturate
+/// the PCIe write-combining buffers instead of stalling on scalar writes.
+#[cfg(target_arch = "x86_64")]
+#[target_feature(enable = "avx2")]
+unsafe fn stream_to_wc_avx2(src: *const u8, dst: *mut u8, len: usize) {
+    use std::arch::x86_64::{_mm_sfence, _mm256_loadu_si256, _mm256_stream_si256};
+    let mut off = 0usize;
+    let align_pad = (32 - (dst as usize & 31)) & 31;
+    let head = align_pad.min(len);
+    if head > 0 {
+        // SAFETY: caller guarantees valid non-overlapping `len` bytes.
+        unsafe { std::ptr::copy_nonoverlapping(src, dst, head) };
+        off = head;
+    }
+    while off + 128 <= len {
+        // SAFETY: `dst + off` is 32-byte aligned and `off + 128 <= len`.
+        unsafe {
+            let v0 = _mm256_loadu_si256(src.add(off).cast());
+            let v1 = _mm256_loadu_si256(src.add(off + 32).cast());
+            let v2 = _mm256_loadu_si256(src.add(off + 64).cast());
+            let v3 = _mm256_loadu_si256(src.add(off + 96).cast());
+            _mm256_stream_si256(dst.add(off).cast(), v0);
+            _mm256_stream_si256(dst.add(off + 32).cast(), v1);
+            _mm256_stream_si256(dst.add(off + 64).cast(), v2);
+            _mm256_stream_si256(dst.add(off + 96).cast(), v3);
+        }
+        off += 128;
+    }
+    while off + 32 <= len {
+        // SAFETY: `dst + off` is 32-byte aligned and `off + 32 <= len`.
+        unsafe {
+            let v = _mm256_loadu_si256(src.add(off).cast());
+            _mm256_stream_si256(dst.add(off).cast(), v);
+        }
+        off += 32;
+    }
+    if off < len {
+        // SAFETY: remaining tail within `len`.
+        unsafe { std::ptr::copy_nonoverlapping(src.add(off), dst.add(off), len - off) };
+    }
+    _mm_sfence();
+}
+
+unsafe fn stream_to_wc(src: *const u8, dst: *mut u8, len: usize) {
+    #[cfg(target_arch = "x86_64")]
+    if len >= 128 && std::arch::is_x86_feature_detected!("avx2") {
+        // SAFETY: AVX2 verified; caller guarantees valid non-overlapping ranges.
+        unsafe { stream_to_wc_avx2(src, dst, len) };
+        return;
+    }
+    // SAFETY: caller guarantees valid non-overlapping ranges.
+    unsafe { std::ptr::copy_nonoverlapping(src, dst, len) };
+}
+
 /// Runs whose pairs are one piece of work.
 const RUNS_AT_A_TIME: usize = 4096;
 
@@ -255,6 +311,7 @@ pub(super) fn take(host: &Host, dirty: &[(std::sync::Arc<Shadow>, Vec<(usize, us
         return None;
     }
     let memory = memory(host, at)?;
+    let wc = on_card();
     let mut moves: Vec<(usize, usize, usize)> = Vec::new();
     let mut work: Vec<(usize, &[(usize, usize)], usize)> = Vec::new();
     for ((shadow, ranges), copy) in dirty.iter().zip(&copies) {
@@ -272,26 +329,61 @@ pub(super) fn take(host: &Host, dirty: &[(std::sync::Arc<Shadow>, Vec<(usize, us
     }
     let one = |i: usize| {
         let (from, ranges, to) = work[i];
-        let mut to = to as *mut [u32; 2];
-        for &(a, b) in ranges.iter().filter(|r| short(r)) {
-            for offset in (a..b).step_by(4) {
-                // SAFETY: inside the copy's mapping (its CPU side, which
-                // the thread that asked, and waits, alone writes in these
-                // ranges) and inside the memory, which has room for every
-                // pair, a piece of work's behind the last one's.
-                unsafe {
-                    let word = ((from + offset) as *const u32).read_unaligned();
-                    to.write([offset as u32, word]);
-                    to = to.add(1);
+        if wc {
+            // Stage 8-byte pairs in L1/L2-hot local memory and flush in one
+            // contiguous AVX2 WC burst instead of thrashing PCIe WC buffers
+            // with thousands of scalar 8-byte writes.
+            let mut staged: Vec<[u32; 2]> = Vec::new();
+            for &(a, b) in ranges.iter().filter(|r| short(r)) {
+                for offset in (a..b).step_by(4) {
+                    // SAFETY: inside the copy's CPU-side mapping.
+                    let word = unsafe { ((from + offset) as *const u32).read_unaligned() };
+                    staged.push([offset as u32, word]);
+                }
+            }
+            if !staged.is_empty() {
+                // SAFETY: `to` has room for `staged.len() * 8` bytes.
+                unsafe { stream_to_wc(staged.as_ptr().cast(), to as *mut u8, staged.len() * 8) };
+            }
+        } else {
+            let mut to = to as *mut [u32; 2];
+            for &(a, b) in ranges.iter().filter(|r| short(r)) {
+                for offset in (a..b).step_by(4) {
+                    // SAFETY: inside the copy's mapping (its CPU side, which
+                    // the thread that asked, and waits, alone writes in these
+                    // ranges) and inside the memory, which has room for every
+                    // pair, a piece of work's behind the last one's.
+                    unsafe {
+                        let word = ((from + offset) as *const u32).read_unaligned();
+                        to.write([offset as u32, word]);
+                        to = to.add(1);
+                    }
                 }
             }
         }
     };
     crate::land::each_under(work.len(), &one);
-    STATS[0].fetch_add(moves.iter().map(|m| m.2 as u64).sum(), Ordering::Relaxed);
+    let move_bytes: u64 = moves.iter().map(|m| m.2 as u64).sum();
+    STATS[0].fetch_add(move_bytes, Ordering::Relaxed);
     STATS[1].fetch_add(moves.len() as u64, Ordering::Relaxed);
     STATS[2].fetch_add(copies.iter().map(|c| u64::from(c.pairs.1)).sum(), Ordering::Relaxed);
-    crate::shadow::copy_all(moves);
+    if wc {
+        if move_bytes >= 256 * 1024 && moves.len() >= 2 {
+            let run_copy = |i: usize| {
+                let (src, dst, len) = moves[i];
+                // SAFETY: disjoint ranges into `memory.data`.
+                unsafe { stream_to_wc(src as *const u8, dst as *mut u8, len) };
+            };
+            crate::land::each_under(moves.len(), &run_copy);
+        } else {
+            for (src, dst, len) in moves {
+                // SAFETY: disjoint ranges into `memory.data`.
+                unsafe { stream_to_wc(src as *const u8, dst as *mut u8, len) };
+            }
+        }
+    } else {
+        crate::shadow::copy_all(moves);
+    }
     STATS[3].fetch_add(began.elapsed().as_micros() as u64, Ordering::Relaxed);
     Some(Own { memory, copies, used: at })
 }
@@ -412,5 +504,22 @@ mod tests {
         assert!(!spare_fits(64 * MIB, MIB));
         // Too-small spare never fits.
         assert!(!spare_fits(16 * MIB, 20 * MIB));
+    }
+
+    #[test]
+    fn stream_to_wc_preserves_bytes_across_unaligned_sizes() {
+        for &offset in &[0usize, 1, 7, 16, 31] {
+            for &len in &[0usize, 13, 127, 128, 255, 513, 4099] {
+                let src: Vec<u8> = (0..len).map(|i| ((i * 31 + offset) & 0xff) as u8).collect();
+                let mut dst = vec![0xAAu8; offset + len + 32];
+                // SAFETY: valid non-overlapping slices.
+                unsafe {
+                    super::stream_to_wc(src.as_ptr(), dst.as_mut_ptr().add(offset), len);
+                }
+                assert_eq!(&dst[offset..offset + len], &src[..], "offset={offset} len={len}");
+                assert!(dst[..offset].iter().all(|&b| b == 0xAA));
+                assert!(dst[offset + len..].iter().all(|&b| b == 0xAA));
+            }
+        }
     }
 }

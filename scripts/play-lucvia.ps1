@@ -113,8 +113,8 @@ $EnvMap = [ordered]@{
     VICTORY_SOFT_TITLE_MAPS        = "2"
     VICTORY_SOFT_WRITE_PAGES       = "1"
     VICTORY_THIN                   = "1"
-    VICTORY_THIN_THREADS           = "6"
-    VICTORY_LAND_THREADS           = "4"
+    VICTORY_THIN_THREADS           = "5"
+    VICTORY_LAND_THREADS           = "3"
     VICTORY_FILL_TITLE             = "2"
     VICTORY_JOIN_PARTS             = "8"
     VICTORY_UPLOAD_AHEAD           = "1"
@@ -129,8 +129,8 @@ $EnvMap = [ordered]@{
     VICTORY_PIPELINE_WAIT_MS       = "0"
     VICTORY_PIPELINE_FAST_WAIT_MS  = "20"
     VICTORY_SCREEN_WAIT_MS         = "8"
-    # Zero-Copy UMA + fast CPU-side send (avoids +11 ms/frame single-thread PCIe write stall)
-    VICTORY_SEND_BAR               = "0"
+    # Xbox-style ReBAR (AVX2 non-temporal WC streaming -> fast CPU + -15 ms GPU) + Zero-Copy UMA
+    VICTORY_SEND_BAR               = "1"
     VICTORY_WINDOWS_BAR_MB         = "0"
     VICTORY_WC_NO_BACK             = "1"
     VICTORY_WC_SUBRANGE_NO_BACK    = "1"
