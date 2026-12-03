@@ -10714,21 +10714,37 @@ fn made_view_with(
             None => MadeIn::None,
         }
     };
-    let range = match view {
-        View::Constant(..) => None,
-        View::Placed(_, resource, desc) if resource[0] == 1 => {
-            let len = u64::from(resource[4]) | u64::from(resource[5]) << 32;
-            let address = u64::from(desc[10]) | u64::from(desc[11]) << 32;
-            (len > 0).then_some((address, len))
+    let stamp = if !mirror_cache_on() {
+        None
+    } else {
+        match view {
+            &View::Constant(address, size) => crate::shadow::copies_stamp(address, u64::from(size).max(1)),
+            View::Placed(_, resource, desc) if resource[0] == 1 => {
+                let len = u64::from(resource[4]) | u64::from(resource[5]) << 32;
+                let address = u64::from(desc[10]) | u64::from(desc[11]) << 32;
+                (len > 0).then(|| crate::shadow::copies_stamp(address, len)).flatten()
+            }
+            View::Placed(..) => None,
+            _ if view.is_buffer() => {
+                buffer_range(view).and_then(|(address, len)| crate::shadow::copies_stamp(address, len.max(1)))
+            }
+            // Texture object SRVs (6,600+ mirrored/frame): cache by monotonic
+            // `HostTexture::serial` + `base` + `prefilled` so repeated slots
+            // skip `CreateShaderResourceView` and copy directly from MirrorCache.
+            View::Shader(resource, _) if *resource != 0 => {
+                crate::resource::host_copy_with(*resource as crate::object::This, |copy| {
+                    (
+                        u64::MAX,
+                        copy.serial,
+                        u64::from(copy.base) << 32
+                            | u64::from(copy.prefilled.load(std::sync::atomic::Ordering::Relaxed)),
+                    )
+                })
+            }
+            _ => None,
         }
-        View::Placed(..) => None,
-        _ if view.is_buffer() => buffer_range(view),
-        _ => None,
     };
-    let Some((address, len)) = mirror_cache_on().then_some(range).flatten() else {
-        return make_staged(keep);
-    };
-    let Some(stamp) = crate::shadow::copies_stamp(address, len.max(1)) else {
+    let Some(stamp) = stamp else {
         return make_staged(keep);
     };
     let Some(host) = host() else { return MadeIn::None };
