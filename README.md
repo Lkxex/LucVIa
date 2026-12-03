@@ -9,7 +9,7 @@
   Focused on Radeon RX 6600 8 GB, 16 GB system RAM, and AMD FSR 3.1.6.
 </p>
 
-**Prologue result.** Approximately **25–32 displayed FPS** in parts of the prologue on an RX 6600 and Ryzen 5 5600 with 100% HUD-less Frame Generation enabled. With upscaling enabled and Frame Generation disabled, the reported base rate is **approximately 12–16 FPS**.
+**Prologue result.** Measured **15.6–18.7 base FPS (31–37 displayed FPS with 100% HUD-less 2x Frame Generation)** in steady-state prologue gameplay on an AMD Radeon RX 6600 (8 GB) and Ryzen 5 5600 (16 GB DDR4) with AMD FSR 3.1.6 (`720p -> 1080p`) and `VICTORY_RT_PRESET=balanced` (`preparing: 20–29 ms`, `GPU: 16–29 ms`, `copy-back: 16–20 ms`, `0` OOM errors).
 
 > **Major Progress Update:** We have **solved the late/slow texture loading bottleneck** on 8 GB VRAM cards (unlocking 1.78 GiB of phantom Series X 4K render-target reservation, boosting texture regrow from `0% -> 98.4%` and cutting VRAM holes from `21% -> 8%`), added **AMD Smart Access Memory / ReBAR direct GDDR6 uploads (`D3D12_HEAP_TYPE_GPU_UPLOAD`)**, **Zero-Copy UMA (`OpenExistingHeapFromAddress1`)**, **proactive startup PSO preloading**, and **16 GB physical RAM protection**. We are making huge strides forward — full, smooth playability on modest AMD RDNA2 hardware is getting very close!
 
@@ -60,8 +60,8 @@ LucVIa v7 rebases onto the modern lock-free `ReVIctory` core (`vram.rs`, `soft.r
 
 | Build | Hardware | Profile | Displayed frame rate |
 | --- | --- | --- | --- |
-| LucVIa v7 | Radeon RX 6600 8 GB, Ryzen 5 5600, 16 GB DDR4, Windows 11 | Series S, AMD FSR 3.1.6 upscaling from 720p to 1080p, HUD-less 2x Frame Generation | **Approximately 25–30 FPS** |
-| LucVIa v7 | Radeon RX 6600 8 GB, Ryzen 5 5600, 16 GB DDR4, Windows 11 | Series S, 720p to 1080p upscaling, Frame Generation off | **Approximately 10–15 FPS** |
+| LucVIa v7 | Radeon RX 6600 8 GB, Ryzen 5 5600, 16 GB DDR4, Windows 11 | Series S, AMD FSR 3.1.6 (`720p -> 1080p`), `RT_PRESET=balanced`, HUD-less 2x Frame Generation | **31–37 displayed FPS** *(15.6–18.7 base FPS)* |
+| LucVIa v7 | Radeon RX 6600 8 GB, Ryzen 5 5600, 16 GB DDR4, Windows 11 | Series S, AMD FSR 3.1.6 (`720p -> 1080p`), `RT_PRESET=balanced`, Frame Generation off | **15.6–18.7 base FPS** *(53.5–64.0 ms/frame)* |
 
 The ranges are project-reported observations in parts of the prologue. The Frame Generation result includes generated frames. The Frame Generation-off result uses upscaling. The late texture loading bottleneck on 8 GB VRAM has been resolved; ongoing work focuses on eliminating remaining audio/frame-pacing stutters toward full playability.
 
