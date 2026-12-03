@@ -481,6 +481,155 @@ pub fn make(
     refused.into_inner().unwrap_or_else(|e| e.into_inner())
 }
 
+/// Proactively loads all `early-pipelines.txt` pipelines from `known-pipelines.bin`
+/// into [`super::make`]'s in-memory `PRELOADED` table as soon as the host D3D12
+/// device comes up (`VICTORY_PIPELINE_PRELOAD=1`, on by default; `0`: off).
+///
+/// Unlike lazy early-queuing (which waits until the title calls
+/// `CreateGraphicsPipelineState` 20-40 s into startup), this warms the live
+/// `ID3D12PipelineState` objects across parallel workers during splash/loading
+/// so subsequent draws hit O(1) in `Pending::new` with zero shader load lag.
+pub(super) fn start_preload() {
+    use std::sync::atomic::{AtomicBool, Ordering};
+    static STARTED: AtomicBool = AtomicBool::new(false);
+    if STARTED.load(Ordering::Relaxed) {
+        return;
+    }
+    if std::env::var_os("VICTORY_PIPELINE_PRELOAD").is_some_and(|v| v == "0") {
+        STARTED.store(true, Ordering::Relaxed);
+        return;
+    }
+    let Some(dir) = super::library::folder() else {
+        return;
+    };
+    if STARTED.swap(true, Ordering::AcqRel) {
+        return;
+    }
+    let _ = std::thread::Builder::new()
+        .name("victory-pso-preload".into())
+        .spawn(move || preload_used(&dir));
+}
+
+fn preload_used(dir: &Path) {
+    use std::os::windows::fs::FileExt;
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    let wanted = super::library::early_keys();
+    if wanted.is_empty() {
+        return;
+    }
+    let bad: HashSet<String> = if bad_list_disabled() {
+        HashSet::new()
+    } else {
+        std::fs::read_to_string(dir.join(WARM_BAD_FILE))
+            .map(|text| parse_bad_keys(&text, &fingerprint()))
+            .unwrap_or_default()
+    };
+    let mut places = HashMap::new();
+    walk_shaders(dir, |stage, hash, at, len| {
+        let _ = places.insert(hash, (stage, at, len));
+    });
+    let Ok(file) = std::fs::File::open(dir.join(SHADERS)) else {
+        return;
+    };
+    let mut items: Vec<(String, Vec<u8>, bool)> = Vec::new();
+    let mut seen: HashSet<String> = HashSet::new();
+    walk_pipelines(dir, |_, bytes| {
+        let Some(id) = bytes.get(..16) else { return };
+        let key: String = id.iter().map(|b| format!("{b:02x}")).collect();
+        if wanted.contains(&key) && !bad.contains(&key) && seen.insert(key.clone()) {
+            let slow = super::library::slow(&key);
+            items.push((key, bytes.to_vec(), slow));
+        }
+    });
+    if items.is_empty() {
+        return;
+    }
+    // Load fast driver-cached pipelines first, slow ones last.
+    items.sort_by_key(|(_, _, slow)| *slow);
+    let total = items.len();
+    let cpus = std::thread::available_parallelism().map_or(4, |n| n.get());
+    let threads = (cpus * 2 / 3).clamp(2, 8).min(total);
+    let started = std::time::Instant::now();
+    tracing::info!(
+        pipelines = total,
+        threads,
+        "proactive PSO preload started (VICTORY_PIPELINE_PRELOAD=1)"
+    );
+
+    let shaders: Mutex<HashMap<[u8; 32], Arc<Shader>>> = Mutex::new(HashMap::new());
+    let shader = |stage: &'static str, hash: &[u8; 32]| -> Option<Arc<Shader>> {
+        if let Some(s) = shaders.lock().unwrap_or_else(|e| e.into_inner()).get(hash) {
+            return Some(s.clone());
+        }
+        let &(_, at, len) = places.get(hash)?;
+        let mut bytes = vec![0; len as usize];
+        let mut done = 0;
+        while done < bytes.len() {
+            match file.seek_read(&mut bytes[done..], at + done as u64) {
+                Ok(0) | Err(_) => return None,
+                Ok(n) => done += n,
+            }
+        }
+        let s = super::shader(stage, &bytes);
+        shaders.lock().unwrap_or_else(|e| e.into_inner()).insert(*hash, s.clone());
+        Some(s)
+    };
+
+    let next = AtomicUsize::new(0);
+    let loaded = AtomicUsize::new(0);
+    let work = |one: bool| {
+        let mut is_lowest = false;
+        // SAFETY: plain thread priority call on our own preload worker.
+        unsafe {
+            use windows::Win32::System::Threading::*;
+            let _ = SetThreadPriority(GetCurrentThread(), THREAD_PRIORITY_BELOW_NORMAL);
+        }
+        loop {
+            if !is_lowest && crate::frame::current() >= 10 {
+                is_lowest = true;
+                // SAFETY: plain thread priority call on our own preload worker.
+                unsafe {
+                    use windows::Win32::System::Threading::*;
+                    let _ = SetThreadPriority(GetCurrentThread(), THREAD_PRIORITY_LOWEST);
+                }
+            }
+            let at = next.fetch_add(1, Ordering::Relaxed);
+            let Some((key, entry, _)) = items.get(at) else { return };
+            if let Some((sh, g)) = parse(entry, &shader)
+                && let Some(pso) = HostPipeline::new(&sh, g.as_deref())
+            {
+                super::make::store_preloaded(key.clone(), pso);
+                loaded.fetch_add(1, Ordering::Relaxed);
+            }
+            if one {
+                return;
+            }
+        }
+    };
+
+    // Open AMD's DxcCache cleanly on a single thread before fanning out.
+    work(true);
+    if threads > 1 {
+        std::thread::scope(|s| {
+            for _ in 0..threads {
+                s.spawn(|| work(false));
+            }
+        });
+    } else {
+        work(false);
+    }
+
+    tracing::info!(
+        loaded = loaded.load(Ordering::Relaxed),
+        total,
+        claimed_hits = super::make::preloaded_hits(),
+        elapsed_ms = started.elapsed().as_millis() as u64,
+        threads,
+        "proactive PSO preload complete"
+    );
+}
+
 #[allow(clippy::type_complexity)]
 fn parse(
     entry: &[u8],

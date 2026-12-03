@@ -21,13 +21,45 @@
 //! its end (run textures-d2, the first after a new translation; Belobug
 //! 18e57db8 found the same).
 
-use std::collections::VecDeque;
+use std::collections::{HashMap, VecDeque};
 use std::sync::atomic::{AtomicBool, AtomicU8, AtomicU64, AtomicUsize, Ordering};
-use std::sync::{Arc, Condvar, Mutex, OnceLock};
+use std::sync::{Arc, Condvar, LazyLock, Mutex, OnceLock};
 use std::time::{Duration, Instant};
 
 use super::Shader;
 use super::host::{GraphicsState, HostPipeline};
+
+/// Live host pipelines proactively built at process startup from
+/// `early-pipelines.txt` + `known-pipelines.bin` before the title even calls
+/// `CreateGraphicsPipelineState`. Claimed O(1) in [`Pending::new`] / [`Pending::make`].
+static PRELOADED: LazyLock<Mutex<HashMap<String, HostPipeline>>> = LazyLock::new(Default::default);
+static PRELOADED_NON_EMPTY: AtomicBool = AtomicBool::new(false);
+static PRELOADED_HITS: AtomicU64 = AtomicU64::new(0);
+
+pub(super) fn store_preloaded(key: String, pso: HostPipeline) {
+    let mut map = PRELOADED.lock().unwrap_or_else(|e| e.into_inner());
+    map.insert(key, pso);
+    PRELOADED_NON_EMPTY.store(true, Ordering::Release);
+}
+
+pub(super) fn take_preloaded(key: &str) -> Option<HostPipeline> {
+    if !PRELOADED_NON_EMPTY.load(Ordering::Acquire) {
+        return None;
+    }
+    let mut map = PRELOADED.lock().unwrap_or_else(|e| e.into_inner());
+    let hit = map.remove(key);
+    if map.is_empty() {
+        PRELOADED_NON_EMPTY.store(false, Ordering::Release);
+    }
+    if hit.is_some() {
+        PRELOADED_HITS.fetch_add(1, Ordering::Relaxed);
+    }
+    hit
+}
+
+pub(super) fn preloaded_hits() -> u64 {
+    PRELOADED_HITS.load(Ordering::Relaxed)
+}
 
 /// What a host pipeline is made from, and the host pipeline once made.
 pub(crate) struct Pending {
@@ -59,14 +91,23 @@ impl Pending {
             key.update(s.hash.as_bytes());
         }
         key.update(graphics.as_ref().map(|g| g.describe()).unwrap_or_default().as_bytes());
+        let key = key.finalize().to_hex()[..32].to_owned();
+        let (made, queue_state) = match take_preloaded(&key) {
+            Some(pso) => {
+                let cell = OnceLock::new();
+                let _ = cell.set(Some(pso));
+                (cell, MAKING)
+            }
+            None => (OnceLock::new(), NOT_QUEUED),
+        };
         Pending {
             screen: graphics.as_ref().is_some_and(|g| g.screen_pass()),
             shaders,
             graphics,
-            queue_state: AtomicU8::new(NOT_QUEUED),
+            queue_state: AtomicU8::new(queue_state),
             was_slow: AtomicBool::new(false),
-            made: OnceLock::new(),
-            key: key.finalize().to_hex()[..32].to_owned(),
+            made,
+            key,
             used: AtomicBool::new(false),
         }
     }
@@ -80,7 +121,9 @@ impl Pending {
         // crashed under stays inside the call for good (see [`guard_start`]),
         // and anyone else asking would wait for it forever.
         if self.made.get().is_none() {
-            let made = if is_bad_key(&self.key) {
+            let made = if let Some(pso) = take_preloaded(&self.key) {
+                Some(pso)
+            } else if is_bad_key(&self.key) {
                 SKIPPED_BAD.fetch_add(1, Ordering::Relaxed);
                 tracing::warn!(key = self.key, shaders = ?self.shaders, "not made: the driver's compiler crashed on it before");
                 None
@@ -363,6 +406,39 @@ fn wait_budget() -> Duration {
     Duration::from_millis(crate::live::PIPELINE_WAIT_MS.get().max(0.0) as u64)
 }
 
+/// Short shared per-frame wait budget (`VICTORY_PIPELINE_FAST_WAIT_MS`, default
+/// 20 ms) used when `VICTORY_PIPELINE_WAIT_MS=0` ONLY for known non-slow cached
+/// pipelines (`wanted_early && !slow`): avoids dropping draws for 2-12 ms
+/// driver-cache loads while keeping 0 ms stutter on cold shader compiles.
+fn fast_wait_budget() -> Duration {
+    static BUDGET: OnceLock<Duration> = OnceLock::new();
+    *BUDGET.get_or_init(|| {
+        let millis = std::env::var("VICTORY_PIPELINE_FAST_WAIT_MS")
+            .ok()
+            .and_then(|v| v.trim().parse().ok())
+            .unwrap_or(20);
+        Duration::from_millis(millis)
+    })
+}
+
+fn effective_wait_budget(
+    screen: bool,
+    screen_budget: Duration,
+    wait_budget: Duration,
+    fast_wait: Duration,
+    fast_cached: bool,
+) -> Duration {
+    if screen {
+        screen_budget
+    } else if !wait_budget.is_zero() {
+        wait_budget
+    } else if fast_cached {
+        fast_wait
+    } else {
+        Duration::ZERO
+    }
+}
+
 /// As [`wait_budget`], for passes over the screen (`VICTORY_SCREEN_WAIT_MS`,
 /// 10 s; 0: like the others). Below the title's 30 s watchdog.
 fn screen_budget() -> Duration {
@@ -411,6 +487,10 @@ pub(crate) fn now(p: &Arc<Pending>) -> bool {
 /// At the title's creation of a pipeline: starts it at once if an earlier
 /// run drew with it (during loading, so the world's first frames find it).
 pub(crate) fn early(p: &Arc<Pending>) {
+    if p.made.get().is_some() {
+        super::library::EARLY.fetch_add(1, Ordering::Relaxed);
+        return;
+    }
     if !p.shaders.is_empty() && super::library::wanted_early(&p.key) {
         super::library::EARLY.fetch_add(1, Ordering::Relaxed);
         start(p, EARLY);
@@ -433,7 +513,12 @@ fn shared_budget() -> bool {
 /// Waits for `p` while frame `frame` has budget left.
 fn wait(p: &Pending, frame: u64) {
     let screen = p.screen && screens_first();
-    let budget = if screen { screen_budget() } else { wait_budget() };
+    let fast_cached = !screen
+        && wait_budget().is_zero()
+        && !fast_wait_budget().is_zero()
+        && super::library::wanted_early(&p.key)
+        && !super::library::slow(&p.key);
+    let budget = effective_wait_budget(screen, screen_budget(), wait_budget(), fast_wait_budget(), fast_cached);
     if budget.is_zero() {
         return;
     }
@@ -674,18 +759,26 @@ fn spawn_worker(screens_only: bool) -> bool {
         .name(format!("victory-pipelines-{slot}"))
         .spawn(move || {
             WORKER_SLOT.set(slot);
-            // Below the title's own threads (loading, recording),
-            // and the streaming one, which is below normal itself
-            // (`VICTORY_PIPELINE_LOWEST=0`: level with it, as before).
-            let lowest = !screens_only && std::env::var_os("VICTORY_PIPELINE_LOWEST").is_none_or(|v| v != "0");
+            // Below the title's own threads (loading, recording): during
+            // startup (frame == 0) run at BELOW_NORMAL so cached pipelines
+            // finish loading quickly, then drop to LOWEST once gameplay runs.
+            let lowest_allowed = !screens_only && std::env::var_os("VICTORY_PIPELINE_LOWEST").is_none_or(|v| v != "0");
+            let mut is_lowest = false;
             // SAFETY: a plain call on our own thread.
             unsafe {
                 use windows::Win32::System::Threading::*;
-                let priority = if lowest { THREAD_PRIORITY_LOWEST } else { THREAD_PRIORITY_BELOW_NORMAL };
-                let _ = SetThreadPriority(GetCurrentThread(), priority);
+                let _ = SetThreadPriority(GetCurrentThread(), THREAD_PRIORITY_BELOW_NORMAL);
             }
             loop {
                 let p = next(screens_only);
+                if lowest_allowed && !is_lowest && crate::frame::current() > 0 {
+                    is_lowest = true;
+                    // SAFETY: a plain call on our own thread.
+                    unsafe {
+                        use windows::Win32::System::Threading::*;
+                        let _ = SetThreadPriority(GetCurrentThread(), THREAD_PRIORITY_LOWEST);
+                    }
+                }
                 {
                     // (If the compiler crashes in here this thread never
                     // returns: `lost` does what follows for it.)
@@ -843,5 +936,19 @@ mod tests {
         assert!(Arc::ptr_eq(&queue.pop(true, 1).unwrap(), &screen));
         assert!(queue.pop(true, 1).is_none());
         assert!(Arc::ptr_eq(&queue.pop(false, 1).unwrap(), &world));
+    }
+
+    #[test]
+    fn dual_tier_wait_waits_for_cached_pipelines_without_stalling_cold_compiles() {
+        let s = Duration::from_millis(8);
+        let f = Duration::from_millis(20);
+        let z = Duration::ZERO;
+        // Screen passes always get screen_budget.
+        assert_eq!(effective_wait_budget(true, s, z, f, false), s);
+        // Explicit non-zero wait_budget takes precedence.
+        assert_eq!(effective_wait_budget(false, s, Duration::from_millis(50), f, false), Duration::from_millis(50));
+        // When wait_budget is 0: fast cached pipelines get fast_wait, cold compiles get 0.
+        assert_eq!(effective_wait_budget(false, s, z, f, true), f);
+        assert_eq!(effective_wait_budget(false, s, z, f, false), z);
     }
 }

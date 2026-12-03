@@ -120,8 +120,10 @@ $EnvMap = [ordered]@{
     VICTORY_TABLE_TEMPLATES        = "1"
     VICTORY_DSTORAGE_PRIORITY      = "below"
     VICTORY_PIPELINE_BOOK          = "1"
-    VICTORY_PIPELINE_WORKERS       = "2"
+    VICTORY_PIPELINE_PRELOAD       = "1"
+    VICTORY_PIPELINE_WORKERS       = "6"
     VICTORY_PIPELINE_WAIT_MS       = "0"
+    VICTORY_PIPELINE_FAST_WAIT_MS  = "20"
     VICTORY_SCREEN_WAIT_MS         = "8"
     # Memory, low-VRAM texture streaming & copy-back elimination (16 GB RAM + 8 GB VRAM)
     VICTORY_WC_NO_BACK             = "1"

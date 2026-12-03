@@ -864,6 +864,12 @@ fn used() -> std::sync::MutexGuard<'static, Option<HashSet<String>>> {
     used
 }
 
+/// Snapshot of the early pipeline keys (`early-pipelines.txt`) for proactive
+/// startup PSO preloading.
+pub(super) fn early_keys() -> HashSet<String> {
+    used().as_ref().cloned().unwrap_or_default()
+}
+
 /// Whether the title pipeline with `key` was requested in this or an earlier run.
 ///
 /// `VICTORY_EARLY_ALL=1`: every title pipeline is started at creation,

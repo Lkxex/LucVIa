@@ -862,6 +862,13 @@ pub fn use_pipeline_cache(dir: std::path::PathBuf) {
     library::use_pipeline_cache(dir);
 }
 
+/// Starts proactive background PSO preloading from `early-pipelines.txt` and
+/// `known-pipelines.bin` once the host D3D12 device is ready.
+#[cfg(windows)]
+pub(crate) fn start_preload() {
+    known::start_preload();
+}
+
 /// Saves the pipeline cache now if anything was added (at the end of a run).
 #[cfg(windows)]
 pub fn save_pipeline_cache() {
