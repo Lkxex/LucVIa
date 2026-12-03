@@ -180,6 +180,7 @@ $EnvMap = [ordered]@{
     VICTORY_EARLY_DEPTH            = "0"
     VICTORY_BVH_BUILDER            = "0"
     VICTORY_SHARPEN                = $Sharpen.ToString("0.##", [Globalization.CultureInfo]::InvariantCulture)
+    VICTORY_RT_PRESET              = "balanced"
     VICTORY_TITLE_QUALITY          = "volumetricsQuality=0,waterQuality=0,mirrorQuality=0,decalQuality=0,waterLightingQuality=0,waterReflectionQuality=0,waterRefractionQuality=0,waterSimulationQuality=0,scatteringVolumeQuality=0,particleQuality=0,hairQuality=0,terrainShadowQuality=0,textureQuality=0"
     VICTORY_PLANES                 = "1"
     VICTORY_FRAME_INTERVAL_MS      = "0"
