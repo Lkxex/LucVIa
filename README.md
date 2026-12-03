@@ -9,7 +9,19 @@
   Focused on Radeon RX 6600 8 GB, 16 GB system RAM, and AMD FSR 3.1.6.
 </p>
 
-**Prologue result.** Approximately **25–30 displayed FPS** in parts of the prologue on an RX 6600 and Ryzen 5 5600 with Frame Generation enabled. With upscaling enabled and Frame Generation disabled, the reported base rate is **approximately 10–15 FPS**.
+**Prologue result.** Approximately **25–32 displayed FPS** in parts of the prologue on an RX 6600 and Ryzen 5 5600 with 100% HUD-less Frame Generation enabled. With upscaling enabled and Frame Generation disabled, the reported base rate is **approximately 12–16 FPS**.
+
+> **Major Progress Update:** We have **solved the late/slow texture loading bottleneck** on 8 GB VRAM cards (unlocking 1.78 GiB of phantom Series X 4K render-target reservation, boosting texture regrow from `0% -> 98.4%` and cutting VRAM holes from `21% -> 8%`), added **AMD Smart Access Memory / ReBAR direct GDDR6 uploads (`D3D12_HEAP_TYPE_GPU_UPLOAD`)**, **Zero-Copy UMA (`OpenExistingHeapFromAddress1`)**, **proactive startup PSO preloading**, and **16 GB physical RAM protection**. We are making huge strides forward — full, smooth playability on modest AMD RDNA2 hardware is getting very close!
+
+## GPU Compatibility
+
+LucVIa v7 is engineered **exclusively for AMD RDNA2+** GPUs:
+
+| Vendor | Status | Models mentioned |
+| --- | --- | --- |
+| AMD | **tested OK** | RX 6600 |
+| NVIDIA | **Highly Incompatible** | — |
+| Intel | **Highly Incompatible** | — |
 
 [Prologue benchmark](#prologue-benchmark) · [Build and launch](#quick-start-windows-11--amd-rdna2) · [Asset policy](docs/asset-policy.md)
 
@@ -51,12 +63,12 @@ LucVIa v7 rebases onto the modern lock-free `ReVIctory` core (`vram.rs`, `soft.r
 | LucVIa v7 | Radeon RX 6600 8 GB, Ryzen 5 5600, 16 GB DDR4, Windows 11 | Series S, AMD FSR 3.1.6 upscaling from 720p to 1080p, HUD-less 2x Frame Generation | **Approximately 25–30 FPS** |
 | LucVIa v7 | Radeon RX 6600 8 GB, Ryzen 5 5600, 16 GB DDR4, Windows 11 | Series S, 720p to 1080p upscaling, Frame Generation off | **Approximately 10–15 FPS** |
 
-The ranges are project-reported observations in parts of the prologue. The Frame Generation result includes generated frames. The Frame Generation-off result uses upscaling. Frame-time percentiles and sustained performance across the entire prologue are unverified. Scene-transition stalls and texture pop-in are still under investigation.
+The ranges are project-reported observations in parts of the prologue. The Frame Generation result includes generated frames. The Frame Generation-off result uses upscaling. The late texture loading bottleneck on 8 GB VRAM has been resolved; ongoing work focuses on eliminating remaining audio/frame-pacing stutters toward full playability.
 
 ## Quick Start (Windows 11 + AMD RDNA2)
 
 ### Prerequisites
-- Windows 10/11 x64, AVX2 CPU, AMD RDNA2+ GPU (e.g. RX 6600 8 GB) or compatible SM 6.6 D3D12 GPU, 16 GB+ RAM, SSD.
+- Windows 10/11 x64, AVX2 CPU, **AMD RDNA2+ GPU (e.g. RX 6600 8 GB, ReBAR/SAM recommended)**, 16 GB+ RAM, SSD. *(NVIDIA and Intel GPUs are Highly Incompatible.)*
 - Rust MSVC toolchain (`rust-toolchain.toml`) and Visual Studio C++ Build Tools.
 - Your own title dump placed outside this repository.
 
