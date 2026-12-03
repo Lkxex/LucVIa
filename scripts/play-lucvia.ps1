@@ -96,6 +96,7 @@ $EnvMap = [ordered]@{
     VICTORY_ASYNC_ALIAS            = "1"
     VICTORY_PLACED_ORDER           = "1"
     VICTORY_PICKED_WRITES          = "2"
+    VICTORY_PICKED_MB              = "8"
     VICTORY_PRECISE_BARRIERS       = "1"
     VICTORY_JOIN_COPIES            = "1"
     VICTORY_INDIRECT_WINDOW        = "1"

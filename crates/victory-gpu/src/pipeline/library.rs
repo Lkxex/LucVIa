@@ -508,9 +508,37 @@ const LIBRARY_FILE: &str = "host-pipelines.bin";
 /// had it mapped (a system that refuses to replace a mapped file): the next
 /// start renames it over the library first ([`Blob::of`]).
 const NEXT_FILE: &str = "host-pipelines.next";
+/// Sentinel present only while `CreatePipelineLibrary` is opening
+/// [`LIBRARY_FILE`]. If still on disk on the next launch, the previous run
+/// crashed inside the driver (`amdxc64.dll 0xC0000005`) while reading a
+/// corrupt library blob; quarantine it and start fresh.
+const OPENING_SENTINEL: &str = "host-pipelines.opening";
+const BAD_LIBRARY_FILE: &str = "host-pipelines.bin.bad";
 const EARLY_FILE: &str = "early-pipelines.txt";
 /// Title pipelines listed for an early start, at most.
 const EARLY_MAX: usize = 100_000;
+
+/// If the previous launch crashed inside `CreatePipelineLibrary` while opening
+/// `host-pipelines.bin`, move the broken file aside so startup recovers cleanly.
+fn quarantine_if_previous_open_crashed(dir: &std::path::Path) -> bool {
+    let sentinel = dir.join(OPENING_SENTINEL);
+    if !sentinel.exists() {
+        return false;
+    }
+    let path = dir.join(LIBRARY_FILE);
+    let bad = dir.join(BAD_LIBRARY_FILE);
+    let _ = std::fs::remove_file(&bad);
+    if path.exists() {
+        let _ = std::fs::rename(&path, &bad).or_else(|_| std::fs::remove_file(&path));
+    }
+    let _ = std::fs::remove_file(dir.join(NEXT_FILE));
+    let _ = std::fs::remove_file(&sentinel);
+    tracing::warn!(
+        quarantined = %bad.display(),
+        "previous run crashed while opening host-pipelines.bin; moved aside and starting a fresh pipeline library"
+    );
+    true
+}
 
 fn library() -> Option<&'static Library> {
     static LIBRARY: OnceLock<Option<Library>> = OnceLock::new();
@@ -531,8 +559,21 @@ fn library() -> Option<&'static Library> {
                     tracing::info!(others, "other processes of this executable running (AMD's driver keeps the cache of 10)");
                 }
             }
-            let blob = DIR.get().map_or(Blob::None, |d| Blob::of(d));
+            let dir = DIR.get().map(PathBuf::as_path);
+            let blob = match dir {
+                Some(d) if !quarantine_if_previous_open_crashed(d) => Blob::of(d),
+                _ => Blob::None,
+            };
+            let sentinel = dir.map(|d| d.join(OPENING_SENTINEL));
+            if !blob.bytes().is_empty()
+                && let Some(s) = &sentinel
+            {
+                let _ = std::fs::write(s, b"opening\n");
+            }
             let library = open(&device, blob);
+            if let Some(s) = &sentinel {
+                let _ = std::fs::remove_file(s);
+            }
             if library.is_none() {
                 tracing::warn!("no host pipeline library: pipelines are not kept");
             }
@@ -1042,5 +1083,23 @@ mod tests {
         let final_bytes = std::fs::read(&target).unwrap();
         assert_eq!(final_bytes.len(), 4096);
         assert!(final_bytes.iter().all(|&b| b == final_bytes[0]));
+    }
+
+    #[test]
+    fn quarantine_moves_corrupt_library_when_opening_sentinel_exists() {
+        let dir = tempfile::tempdir().unwrap();
+        let lib = dir.path().join(LIBRARY_FILE);
+        let sentinel = dir.path().join(OPENING_SENTINEL);
+        let bad = dir.path().join(BAD_LIBRARY_FILE);
+        std::fs::write(&lib, b"corrupt-blob").unwrap();
+        assert!(!quarantine_if_previous_open_crashed(dir.path()));
+        assert!(lib.exists());
+        assert!(!bad.exists());
+
+        std::fs::write(&sentinel, b"opening\n").unwrap();
+        assert!(quarantine_if_previous_open_crashed(dir.path()));
+        assert!(!lib.exists());
+        assert!(!sentinel.exists());
+        assert_eq!(std::fs::read(&bad).unwrap(), b"corrupt-blob");
     }
 }

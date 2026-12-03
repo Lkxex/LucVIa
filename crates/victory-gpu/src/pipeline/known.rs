@@ -664,7 +664,7 @@ fn preload_used(dir: &Path) {
     items.sort_by_key(|(_, _, slow)| *slow);
     let total = items.len();
     let cpus = std::thread::available_parallelism().map_or(4, |n| n.get());
-    let threads = (cpus * 2 / 3).clamp(2, 8).min(total);
+    let threads = (cpus / 2).clamp(2, 4).min(total);
     let started = std::time::Instant::now();
     tracing::info!(
         pipelines = total,
