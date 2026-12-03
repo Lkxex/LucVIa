@@ -122,6 +122,8 @@ $EnvMap = [ordered]@{
     VICTORY_MAP_THREADS            = "1"
     VICTORY_TITLE_PRIORITIES       = "1"
     VICTORY_AMBIENT                = "0.8"
+    VICTORY_AMBIENT_AIR            = "1"
+    VICTORY_AMBIENT_ALPHA          = "1"
     VICTORY_TABLE_TEMPLATES        = "1"
     VICTORY_DSTORAGE_PRIORITY      = "below"
     VICTORY_PIPELINE_BOOK          = "1"
@@ -130,8 +132,8 @@ $EnvMap = [ordered]@{
     VICTORY_PIPELINE_WAIT_MS       = "0"
     VICTORY_PIPELINE_FAST_WAIT_MS  = "20"
     VICTORY_SCREEN_WAIT_MS         = "8"
-    # Xbox-style ReBAR (AVX2 non-temporal WC streaming -> fast CPU + -15 ms GPU) + Zero-Copy UMA
-    VICTORY_SEND_BAR               = "1"
+    # 16 GB RAM + 8 GB VRAM headroom (prevents 0x8007000E shared-GPU OOM on cafe/city exit)
+    VICTORY_SEND_BAR               = "0"
     VICTORY_WINDOWS_BAR_MB         = "0"
     VICTORY_WC_NO_BACK             = "1"
     VICTORY_WC_SUBRANGE_NO_BACK    = "1"
@@ -139,7 +141,7 @@ $EnvMap = [ordered]@{
     VICTORY_GPU_RO_SKIP            = "1"
     VICTORY_LAND_SKIP              = "1"
     VICTORY_INPLACE                = "1"
-    VICTORY_INPLACE_MB             = "1536"
+    VICTORY_INPLACE_MB             = "512"
     VICTORY_FILE_PHYSICAL          = "0"
     VICTORY_WATCH_LARGE_XMEM       = "1"
     VICTORY_RESIDENCY              = "1"
@@ -166,7 +168,7 @@ $EnvMap = [ordered]@{
     VICTORY_WINDOWS_SPARSE         = "0"
     VICTORY_WINDOW_TAILS           = "1"
     VICTORY_BURY_LAG               = "4"
-    VICTORY_WINDOW_BUDGET_MB       = "96"
+    VICTORY_WINDOW_BUDGET_MB       = "64"
     VICTORY_SNAPSHOT_POOL          = "24"
     # RDNA2 GPU & visual guardrails (use CLAMP_SCAN + INDIRECT_BATCH_WIDE instead of MESH_LAUNCH by default)
     VICTORY_MESH_LAUNCH            = "0"
