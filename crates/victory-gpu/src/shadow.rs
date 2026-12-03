@@ -3735,6 +3735,19 @@ pub(crate) fn let_go_idle() {
                 keep = bytes / 2;
             }
         }
+        // On <= 18 GiB physical RAM PCs (e.g. 16 GiB systems), react to low free
+        // physical RAM BEFORE Windows evicts the game's working set to the SSD
+        // pagefile (which causes dstorage + frame-time collapse even when pagefile
+        // commit still looks plentiful).
+        if total <= 18 << 30 {
+            if free <= 1536 << 20 {
+                idle_ms = idle_ms.min(2_000);
+                keep = keep.min(bytes / 2);
+            } else if free <= 2304 << 20 {
+                idle_ms = idle_ms.min(5_000);
+                keep = keep.min(bytes);
+            }
+        }
     }
     // Also react to WDDM non-local shared GPU memory headroom (50% of host RAM
     // on Windows): even when pagefile commit is large, exceeding the shared GPU
