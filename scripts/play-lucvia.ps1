@@ -115,7 +115,6 @@ $EnvMap = [ordered]@{
     VICTORY_THIN                   = "1"
     VICTORY_THIN_THREADS           = "6"
     VICTORY_LAND_THREADS           = "4"
-    VICTORY_RELAY_COPY             = "1"
     VICTORY_FILL_TITLE             = "2"
     VICTORY_JOIN_PARTS             = "8"
     VICTORY_UPLOAD_AHEAD           = "1"
