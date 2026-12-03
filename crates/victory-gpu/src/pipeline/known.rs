@@ -248,6 +248,104 @@ pub fn keys(dir: &Path) -> Vec<String> {
     all
 }
 
+/// Compact structural metadata parsed from one `known-pipelines.bin` entry for
+/// smart PSO mining (`victory warm --smart`).
+#[derive(Clone, Debug)]
+pub struct PipelineMeta {
+    pub key: String,
+    /// Stage indices matching [`STAGES`] (`0`=vertex, `1`=pixel, `5`=compute, `6`=amp, `7`=mesh).
+    pub stages: Vec<u8>,
+    pub shader_hashes: Vec<[u8; 32]>,
+    /// BLAKE3 hash of the serialized `GraphicsState` (`None` for compute pipelines).
+    pub graphics_state_hash: Option<[u8; 32]>,
+}
+
+/// Result of [`smart_selection`]: `(pipeline_index, tier)` pairs plus per-tier counts.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct SmartReport {
+    pub selected: Vec<(usize, u8)>,
+    /// `[tier0_used, tier1_compute, tier2_mesh_shared, tier3_vertex_shared]`.
+    pub tier_counts: [usize; 4],
+}
+
+/// Reads structural metadata for every pipeline entry in `dir`.
+pub fn metadata(dir: &Path) -> Vec<PipelineMeta> {
+    let mut all = Vec::new();
+    walk_pipelines(dir, |_, entry| {
+        let key: String = entry.get(..16).unwrap_or_default().iter().map(|b| format!("{b:02x}")).collect();
+        let mut stages = Vec::new();
+        let mut shader_hashes = Vec::new();
+        let mut graphics_state_hash = None;
+        if let Some(rest) = entry.get(16..)
+            && let Some((&count, mut rest)) = rest.split_first()
+        {
+            let mut ok = true;
+            for _ in 0..count {
+                if let Some((head, after)) = rest.split_first_chunk::<33>() {
+                    stages.push(head[0]);
+                    let mut hash = [0u8; 32];
+                    hash.copy_from_slice(&head[1..]);
+                    shader_hashes.push(hash);
+                    rest = after;
+                } else {
+                    ok = false;
+                    break;
+                }
+            }
+            if ok
+                && let Some((&is_gfx, gstate)) = rest.split_first()
+                && is_gfx != 0
+            {
+                graphics_state_hash = Some(*blake3::hash(gstate).as_bytes());
+            }
+        }
+        all.push(PipelineMeta { key, stages, shader_hashes, graphics_state_hash });
+    });
+    all
+}
+
+/// Selects high-value pipelines from `metas` without blindly compiling tens of
+/// thousands of unused permutation variants:
+/// - Tier 0: pipelines already observed in `early` (`early-pipelines.txt`)
+/// - Tier 1: all Compute pipelines (`stages == [5]`)
+/// - Tier 2: Mesh/Amplification graphics pipelines that share BOTH an active
+///   `early` `GraphicsState` (exact pass/RT/DSV layout) AND at least one `early` shader
+/// - Tier 3: Vertex/other graphics pipelines sharing BOTH an active `early`
+///   `GraphicsState` AND at least one `early` shader
+pub fn smart_selection(metas: &[PipelineMeta], early: &HashSet<&str>) -> SmartReport {
+    let mut early_shaders: HashSet<[u8; 32]> = HashSet::new();
+    let mut early_gstates: HashSet<[u8; 32]> = HashSet::new();
+    for m in metas {
+        if early.contains(m.key.as_str()) {
+            early_shaders.extend(m.shader_hashes.iter().copied());
+            if let Some(g) = m.graphics_state_hash {
+                early_gstates.insert(g);
+            }
+        }
+    }
+    let mut report = SmartReport::default();
+    for (idx, m) in metas.iter().enumerate() {
+        let tier = if early.contains(m.key.as_str()) {
+            Some(0u8)
+        } else if m.stages.as_slice() == [5] {
+            Some(1u8)
+        } else if let Some(g) = m.graphics_state_hash
+            && early_gstates.contains(&g)
+            && m.shader_hashes.iter().any(|h| early_shaders.contains(h))
+        {
+            let is_mesh = m.stages.iter().any(|&s| s == 6 || s == 7);
+            Some(if is_mesh { 2u8 } else { 3u8 })
+        } else {
+            None
+        };
+        if let Some(t) = tier {
+            report.tier_counts[usize::from(t)] += 1;
+            report.selected.push((idx, t));
+        }
+    }
+    report
+}
+
 /// What a driver's cached pipelines depend on besides the title's: the
 /// translator with its settings, and the driver.
 pub fn fingerprint() -> String {
@@ -1085,5 +1183,32 @@ mod tests {
                 k_bad_tag,
             ])
         );
+    }
+
+    #[test]
+    fn smart_selection_mines_used_compute_and_shared_pass_graphics_only() {
+        let s_used = [1u8; 32];
+        let s_other = [2u8; 32];
+        let s_unused = [3u8; 32];
+        let g_active = [10u8; 32];
+        let g_foreign = [20u8; 32];
+        let metas = vec![
+            // 0: early used mesh+pixel
+            PipelineMeta { key: "k0".into(), stages: vec![7, 1], shader_hashes: vec![s_used, s_other], graphics_state_hash: Some(g_active) },
+            // 1: unseen compute -> Tier 1
+            PipelineMeta { key: "k1".into(), stages: vec![5], shader_hashes: vec![s_unused], graphics_state_hash: None },
+            // 2: unseen mesh+pixel sharing active gstate + early shader -> Tier 2
+            PipelineMeta { key: "k2".into(), stages: vec![7, 1], shader_hashes: vec![s_used, s_unused], graphics_state_hash: Some(g_active) },
+            // 3: unseen vertex+pixel sharing active gstate + early shader -> Tier 3
+            PipelineMeta { key: "k3".into(), stages: vec![0, 1], shader_hashes: vec![s_unused, s_other], graphics_state_hash: Some(g_active) },
+            // 4: foreign gstate (e.g. Series X 4K / unused pass) -> skipped
+            PipelineMeta { key: "k4".into(), stages: vec![7, 1], shader_hashes: vec![s_used], graphics_state_hash: Some(g_foreign) },
+            // 5: active gstate but completely unrelated shaders -> skipped
+            PipelineMeta { key: "k5".into(), stages: vec![0, 1], shader_hashes: vec![s_unused], graphics_state_hash: Some(g_active) },
+        ];
+        let early = HashSet::from(["k0"]);
+        let report = smart_selection(&metas, &early);
+        assert_eq!(report.selected, vec![(0, 0), (1, 1), (2, 2), (3, 3)]);
+        assert_eq!(report.tier_counts, [1, 1, 1, 1]);
     }
 }

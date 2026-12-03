@@ -155,11 +155,19 @@ pub fn check_status() -> Result<()> {
     Ok(())
 }
 
+/// Which known pipelines [`run`] warms.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Scope {
+    All,
+    Used,
+    Smart,
+}
+
 pub fn run(
     jobs: Option<usize>,
     limit: Option<usize>,
     again: bool,
-    used: bool,
+    scope: Scope,
     these: Option<String>,
     threads: usize,
     progress: bool,
@@ -197,7 +205,35 @@ pub fn run(
     };
     let early = std::fs::read_to_string(dir.join("early-pipelines.txt")).unwrap_or_default();
     let early: HashSet<&str> = early.lines().collect();
-    let all = select_pipelines(&keys, &done, &bad, &early, again, used, limit);
+    let all = if scope == Scope::Smart {
+        let metas = known::metadata(&dir);
+        let report = known::smart_selection(&metas, &early);
+        let mut picked: Vec<(usize, u8)> = report
+            .selected
+            .into_iter()
+            .filter(|&(n, _)| {
+                let key = keys[n].as_str();
+                (again || !done.contains(key)) && (again || !bad.contains(key))
+            })
+            .collect();
+        picked.sort_by_key(|&(n, tier)| (tier, &keys[n]));
+        let remaining_total = picked.len();
+        picked.truncate(limit.unwrap_or(usize::MAX));
+        println!(
+            "smart PSO miner: {} high-value targets from {} known (tier0_used={}, tier1_compute={}, tier2_mesh={}, tier3_vertex={}; {} remaining, {} selected)",
+            report.tier_counts.iter().sum::<usize>(),
+            keys.len(),
+            report.tier_counts[0],
+            report.tier_counts[1],
+            report.tier_counts[2],
+            report.tier_counts[3],
+            remaining_total,
+            picked.len()
+        );
+        picked.into_iter().map(|(n, _)| n).collect()
+    } else {
+        select_pipelines(&keys, &done, &bad, &early, again, scope == Scope::Used, limit)
+    };
     let cores = std::thread::available_parallelism().map_or(4, |n| n.get());
     let jobs = jobs.unwrap_or(cores * 2 / 3).max(1);
     let others = known::others_of_this_executable();

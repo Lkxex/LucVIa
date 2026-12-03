@@ -156,6 +156,9 @@ enum Command {
         /// Only the pipelines earlier runs drew with.
         #[arg(long)]
         used: bool,
+        /// Smart PSO miner: used pipelines + all compute + graphics sharing active pass state & shaders.
+        #[arg(long)]
+        smart: bool,
         /// (What the processes it starts are given.)
         #[arg(long, hide = true)]
         these: Option<String>,
@@ -289,11 +292,18 @@ fn main() -> Result<()> {
         }
         Command::Shaders { paths, jobs, list, progress } => translate::precompile(paths, jobs, list, progress),
         #[cfg(windows)]
-        Command::Warm { jobs, limit, again, used, these, threads, check, progress } => {
+        Command::Warm { jobs, limit, again, used, smart, these, threads, check, progress } => {
             if check {
                 warm::check_status()
             } else {
-                warm::run(jobs, limit, again, used, these, threads, progress)
+                let scope = if used {
+                    warm::Scope::Used
+                } else if smart {
+                    warm::Scope::Smart
+                } else {
+                    warm::Scope::All
+                };
+                warm::run(jobs, limit, again, scope, these, threads, progress)
             }
         }
         Command::Run {

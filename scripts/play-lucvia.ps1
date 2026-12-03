@@ -24,6 +24,7 @@ param(
     [switch]$NoMeshLaunch,
     [switch]$DebugBuild,
     [switch]$PrepareOnly,
+    [switch]$SmartWarm,
     [switch]$DryRun
 )
 
@@ -211,8 +212,9 @@ if ($DryRun) {
     return
 }
 
-if ($PrepareOnly) {
-    & $VictoryExe warm --used --jobs 2
+if ($PrepareOnly -or $SmartWarm) {
+    $WarmFlag = if ($SmartWarm) { "--smart" } else { "--used" }
+    & $VictoryExe warm $WarmFlag --jobs 4
     if ($LASTEXITCODE -ne 0) {
         exit $LASTEXITCODE
     }
